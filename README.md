@@ -1,6 +1,6 @@
 # GhSec
 
-集中管理 GitHub Actions 的 Secrets 和 Variables，一次选择多个仓库，核对后批量写入。使用 GitHub 账号登录，配置保存在自己的 GitHub 仓库里。无需数据库。
+管理 GitHub Actions 的 Secrets 和 Variables。可以直接维护单个仓库的配置，也可以将常用配置保存到自己的配置仓库，核对后批量写入多个仓库。使用 GitHub 账号登录，无需数据库。
 
 - [apps/web](apps/web) 使用 Vite、React、React Router 和 Ant Design。浏览器自动加密保存 Secret，注入时用目标仓库的公钥重新加密。
 - [apps/worker](apps/worker) 使用 [Hono](https://hono.dev/docs/getting-started/cloudflare-workers) 处理 GitHub OAuth、会话和受限的 GitHub API 请求。Cloudflare Workers [静态资源托管](https://developers.cloudflare.com/workers/static-assets/) 提供同域前端。
@@ -70,14 +70,27 @@ pnpm dev
 
 ## 使用与存储
 
-- 在「配置管理」新建 Variable 或 Secret。名称自动转成大写。编辑时可替换值，名称和类型保持固定。删除源配置不会删除已写入其他仓库的值。
+### 仓库管理
+
+打开「仓库管理」，搜索并选择目标仓库。页面会按需读取该仓库的 **Actions 仓库级配置**，包括直接在 GitHub 上创建的条目。这里不包含组织共享配置、命名环境（如 `production`）的配置或工作流文件中的 `env`。
+
+- **Variable** 显示名称、值和更新时间，可新建、编辑值或删除。
+- **Secret** 只显示名称和更新时间。新建或替换时可手动输入，也可从配置库选择已有的 Secret。浏览器会用目标仓库公钥加密。替换时保留目标名称，源配置可以不同名。
+- 保存和确认删除会直接修改所选仓库，不影响配置库或其他仓库。删除或替换后不能从 GitHub 取回旧密钥。直接修改不计入「注入记录」。
+- 归档仓库和已知只读仓库只提供查看。配置仓库由「配置管理」维护。若只有一类配置读取失败，仍可管理另一类。配置库不可用时仍可手动输入新值。
+- 新建前核对同类型名称是否已存在，编辑和删除前核对更新时间。遇到冲突请刷新仓库配置。核对和写入是两次请求，同一秒内或核对后发生的并发变更仍可能被覆盖。
+
+### 配置管理与批量注入
+
+- 在「配置管理」新建或编辑 Variable 和 Secret。名称自动转成大写，两种类型之间也不能重名。编辑时可改名、替换值或同时修改两者，类型保持不变。仅修改 Secret 名称时，将「替换密钥」留空即可，浏览器会用新名称重新加密原值。
+- 修改名称或删除源配置不会改动已注入的仓库。再次注入将使用新名称，旧配置会保留。请检查工作流中的引用，确认不再需要旧配置后可到「仓库管理」删除。
 - 登录后即可保存和注入 Secret，无需再输入密码。保存后列表和编辑框都不显示原文。批量写入前会先校验选中的全部 Secret，密钥不匹配时整个批次都不会写入。
 - 在「批量注入」筛选并勾选配置和仓库。「全选」作用于当前筛选结果，改变筛选条件会保留之前的选择。配置仓库、归档仓库和已知只读仓库不可勾选。
 - 核对确认窗口中的所有目标。已有的同名同类型项会被覆盖，已写入的项无法自动回滚。写入按顺序执行，可在当前项结束后停止，在结果窗口重试未成功项。授权失效或触发限流时停止后续写入。
 - 10 分钟未操作会关闭未保存的配置编辑窗口，并停止含 Secret 的批次中后续的写入。已经发出的请求仍可能完成。
 - 「注入记录」只在本次页面会话内保留仓库名、配置名和执行结果，不记录值。刷新网页会清空记录，有效的 GitHub 登录仍会保留。使用共享电脑后请退出登录。
 
-应用仅管理配置仓库中带专用前缀的 **Actions Variables**。前缀区分存储类型，避免误改仓库已有的变量。写入目标时会移除前缀。
+「配置管理」仅管理配置仓库中带专用前缀的 **Actions Variables**。前缀区分存储类型，避免误改仓库已有的变量。写入目标时会移除前缀。
 
 | 在页面中创建 | 配置仓库里的 Variable | 目标仓库里的 Actions 配置 |
 | --- | --- | --- |
@@ -85,7 +98,7 @@ pnpm dev
 | Variable · `SERVER_PORT` | `GHSEC_VAR_SERVER_PORT`，明文 | Variable · `SERVER_PORT` |
 | Secret · `MAIN_SERVER_SSH_KEY` | `GHSEC_SEC_MAIN_SERVER_SSH_KEY`，密文 | Secret · `MAIN_SERVER_SSH_KEY` |
 
-已有的无前缀变量不会自动导入。可以在页面中按原名新建对应配置。GitHub 的 [Variables API](https://docs.github.com/en/rest/actions/variables) 支持读取原值，[Secrets API](https://docs.github.com/en/rest/actions/secrets) 只支持读取元数据。无法从已存在的 GitHub Secret 反向导入私钥。
+已有的无前缀变量不会自动导入配置库。可以在页面中按原名新建对应配置。GitHub 的 [Variables API](https://docs.github.com/en/rest/actions/variables) 支持读取原值，[Secrets API](https://docs.github.com/en/rest/actions/secrets) 只支持读取元数据。无法从已存在的 GitHub Secret 反向导入私钥。
 
 ## 安全边界
 
@@ -93,7 +106,7 @@ pnpm dev
 - 登录最长保留 8 小时。页面请求会校验当前会话标识，避免切换账号后旧标签页继续写入。退出会清除浏览器 Cookie，已复制的 Cookie 在到期前仍可能有效。如要撤销 GitHub 授权，请到 [Authorized OAuth Apps](https://github.com/settings/applications) 操作。
 - GitHub OAuth 的 [`repo` 权限](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) 涵盖公有和私有仓库，范围较大。只在可信站点登录，限制前端仓库和发布流程的写权限。避免和不可信网页共用同一域名。分发前确认目标仓库及工作流可信，尽量为不同项目分配独立、权限有限的凭据。
 - Worker 通过 HKDF-SHA-256 从 `SESSION_SECRET` 分别派生 Cookie 密钥和配置密钥。配置密钥绑定 GitHub 用户数字 ID 和配置仓库全名。更换账号或重命名配置仓库会改变密钥，同一仓库的不同用户不能互相解密。
-- 保存或注入 Secret 时，Worker 重新检查 GitHub 身份和源仓库的 Variables 读取权限后，将配置密钥返回给当前页面。根密钥留在 Worker。浏览器将配置密钥导入为不可导出的 AES-256-GCM 密钥，仅在当前操作中使用。每次保存使用独立的 12 字节随机 IV，并认证版本和配置名。不要手动修改配置名。
+- 使用配置库中的 Secret 时，Worker 重新检查 GitHub 身份和源仓库的 Variables 读取权限后，将配置密钥返回给当前页面。根密钥留在 Worker。浏览器将配置密钥导入为不可导出的 AES-256-GCM 密钥，仅在当前操作中使用。每次保存使用独立的 12 字节随机 IV，并认证版本和配置名。请在 GhSec 中改名，直接在 GitHub 上重命名存放密文的变量会导致解密失败。在「仓库管理」手动输入 Secret 直接写入目标仓库时，无需配置库密钥。
 - Worker 能派生配置密钥，能控制 Worker 或使用你登录会话的人也能取得该密钥。请保护部署权限和已登录的浏览器。
 - 写入目标 Secret 时，浏览器将解密后的值用该仓库公钥封装为 libsodium sealed box，提交密文和 key ID。普通 Variable 以明文提交。GitHub 的[单个变量上限为 48 KB](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#limits-for-configuration-variables)，再扣除密文封装与 Base64 开销，当前格式单个 Secret 最多支持 36,827 个 UTF-8 字节。
 - 写入前会复查源配置。GitHub 的多次请求没有跨仓库事务，避免在多个页面同时修改配置，尤其是同时创建第一个 Secret。网络中断时请核对目标端状态。

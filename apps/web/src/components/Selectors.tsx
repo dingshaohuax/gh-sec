@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react'
 import { Button, Checkbox, Dropdown, Empty, Input, Select, Spin, Tooltip } from 'antd'
 import {
-  BookMarked, Braces, ChevronDown, Ellipsis, KeyRound, LockKeyhole, Pencil,
+  BookMarked, Braces, ChevronDown, ChevronRight, Ellipsis, KeyRound, LockKeyhole, Pencil,
   Plus, RefreshCw, Search, Trash2,
 } from 'lucide-react'
 import { writable, type Config } from '../lib/configs'
 import type { Repository } from '../lib/github'
+import type { TargetItem } from '../lib/targets'
 
 type Selection = {
   selected: string[]
@@ -39,12 +40,12 @@ function Row({ selected, onChange, name, disabled, children }: Selection & {
 }
 
 type PanelProps = {
-  title: string; step?: number; actions: ReactNode; children: ReactNode
+  title: ReactNode; step?: number; actions: ReactNode; children: ReactNode
   filters: string[]; onFilter: (value: number, text: string) => void
   loading: boolean; placeholder: string
 }
 
-function Panel({ title, step, actions, children, filters, onFilter, loading, placeholder }: PanelProps) {
+export function Panel({ title, step, actions, children, filters, onFilter, loading, placeholder }: PanelProps) {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState(0)
   return <section className="panel">
@@ -69,12 +70,12 @@ function Panel({ title, step, actions, children, filters, onFilter, loading, pla
   </section>
 }
 
-function ConfigInfo({ item }: { item: Config }) {
+export function ConfigInfo({ item }: { item: Config | TargetItem }) {
   const secret = item.kind === 'Secret'
   return <>
     <span className={`kind-icon ${item.kind}`}>{secret ? <KeyRound size={18} /> : <Braces size={19} />}</span>
     <span className="entry">
-      <span className="config-name">{item.name}</span>
+      <span className="config-name" title={item.name}>{item.name}</span>
       {secret ? <span className="masked">••••••••••••</span>
         : <span className="preview" title={item.value}>{item.value}</span>}
     </span>
@@ -130,29 +131,36 @@ const languages: Record<string, string> = {
   HTML: '#e34c26', Ruby: '#b42023', Swift: '#f05138', Kotlin: '#a97bff', Dart: '#00b4ab',
 }
 
-function RefreshButton({ refresh, loading }: { refresh: () => void; loading: boolean }) {
-  return <Tooltip title="重新加载仓库和配置">
+export function RefreshButton({ refresh, loading, title = '重新加载仓库和配置' }: {
+  refresh: () => void; loading: boolean; title?: string
+}) {
+  return <Tooltip title={title}>
     <Button type="text" className="refresh" icon={<RefreshCw size={15}/>} loading={loading} onClick={refresh}>刷新</Button>
   </Tooltip>
 }
 
-export function RepoPanel({ repos, source, loading, refresh, ...selection }: Selection & {
+type RepoPicker = { current: string; openRepo: (name: string) => void }
+
+export function RepoPanel({ repos, source, loading, refresh, ...selection }: (Selection | RepoPicker) & {
   repos: Repository[]; source: string; loading: boolean; refresh: () => void
 }) {
   const [[scope, text], filter] = useState<[number, string]>([0, ''])
+  const single = 'openRepo' in selection
+  const filters = ['全部仓库', '公开仓库', '私有仓库']
+  if (!single) filters.push('仅看已选')
   const items = repos.filter(repo => repo.full_name.toLowerCase().includes(text)
     && (scope === 0 || (scope === 1 && !repo.private) || (scope === 2 && repo.private)
-      || (scope === 3 && selection.selected.includes(repo.full_name))))
-  return <Panel step={2} title="目标仓库" placeholder="搜索仓库名称" loading={loading}
-    filters={['全部仓库', '公开仓库', '私有仓库', '仅看已选']} onFilter={(value, text) => filter([value, text])}
+      || (scope === 3 && !single && selection.selected.includes(repo.full_name))))
+  return <Panel step={single ? undefined : 2} title={single ? '选择仓库' : '目标仓库'} placeholder="搜索仓库名称" loading={loading}
+    filters={filters} onFilter={(value, text) => filter([value, text])}
     actions={<RefreshButton loading={loading} refresh={refresh}/>}>
-    <SelectAll {...selection} visible={items.filter(repo => !writable(repo, source)).map(r => r.full_name)} />
+    {!single && <SelectAll {...selection} visible={items.filter(repo => !writable(repo, source)).map(r => r.full_name)} />}
     <div className="rows">
       {!items.length && !loading && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的仓库"/>}
       {items.map(repo => {
         const restricted = writable(repo, source)
         const [owner, name] = repo.full_name.split('/')
-        return <Row {...selection} key={repo.id} name={repo.full_name} disabled={!!restricted}>
+        const info = <>
           <BookMarked size={18} className="repo-icon"/>
           <span className="repo-name" title={repo.full_name}>
             <span className="repo-owner">{owner}<span className="slash">/</span></span><b>{name}</b>
@@ -161,6 +169,19 @@ export function RepoPanel({ repos, source, loading, refresh, ...selection }: Sel
             {repo.private && !restricted && <LockKeyhole size={11}/>}
             {restricted || (repo.private ? 'Private' : 'Public')}
           </span>
+        </>
+        if (single) {
+          const current = selection.current === repo.full_name
+          const isSource = repo.full_name.toLowerCase() === source.toLowerCase()
+          return <button key={repo.id} className={`row repo-option ${current ? 'chosen' : ''}`}
+            aria-pressed={current} aria-label={repo.full_name} disabled={isSource}
+            title={isSource ? '请在「配置管理」中管理配置仓库' : repo.full_name}
+            onClick={() => selection.openRepo(repo.full_name)}>
+            {info}<ChevronRight size={16}/>
+          </button>
+        }
+        return <Row {...selection} key={repo.id} name={repo.full_name} disabled={!!restricted}>
+          {info}
           {repo.language && <span className="language">
             <i style={{ backgroundColor: languages[repo.language] ?? '#8b97ac' }}/>
             {repo.language}

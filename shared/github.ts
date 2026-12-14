@@ -9,6 +9,7 @@ export type Repository = {
   permissions?: { admin?: boolean; push?: boolean }
 }
 export type RepoVariable = { name: string; value: string; updated_at: string }
+export type RepoSecret = { name: string; updated_at: string }
 export const prefix = { Secret: 'GHSEC_SEC_', Variable: 'GHSEC_VAR_' } as const
 export const secretPrefix = 'ghsec:v2:'
 

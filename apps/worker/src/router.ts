@@ -1,7 +1,8 @@
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import {
-  checkVariable, prefix, secretPrefix, splitSecret, validateName, validRepo, type Repository, type RepoVariable,
+  checkVariable, prefix, secretPrefix, splitSecret, validateName, validRepo,
+  type Repository, type RepoSecret, type RepoVariable,
 } from '../../../shared/github'
 import type { WorkerEnvironment } from './env'
 import { deriveVaultKey } from './keys'
@@ -62,12 +63,16 @@ function validValue(value: unknown, secret: boolean): value is string {
   }
 }
 
-async function jsonFields<K extends string>(c: Ctx, keys: K[]): Promise<Record<K, string> | null> {
+async function jsonFields<K extends string, O extends string = never>(
+  c: Ctx, keys: K[], optional: O[] = [],
+): Promise<(Record<K, string> & Partial<Record<O, string>>) | null> {
   if (!/^application\/json(?:\s*;|$)/i.test(c.req.header('content-type') ?? '')) return null
-  const data = await c.req.json<Record<K, unknown>>().catch(() => null)
+  const data = await c.req.json<Record<string, unknown>>().catch(() => null)
+  const allowed: string[] = [...keys, ...optional]
   if (!data || typeof data !== 'object' || Array.isArray(data)
-    || Object.keys(data).length !== keys.length || !keys.every(k => typeof data[k] === 'string')) return null
-  return data as Record<K, string>
+    || !keys.every(key => Object.hasOwn(data, key))
+    || !Object.keys(data).every(key => allowed.includes(key) && typeof data[key] === 'string')) return null
+  return data as Record<K, string> & Partial<Record<O, string>>
 }
 
 // Build all upstream requests locally. No client URL, header or arbitrary body is forwarded.
@@ -116,6 +121,13 @@ function pageNumber(c: Ctx) {
   return /^[1-9]\d{0,5}$/.test(page) ? Number(page) : 0
 }
 
+const pageSize = 30
+
+function hasNextPage(response: Response, page: number, count: number, total: number) {
+  return count > 0 && ((page - 1) * pageSize + count < total
+    || response.headers.get('link')?.includes('rel="next"') === true)
+}
+
 router.get('/repositories', async c => {
   const page = pageNumber(c)
   if (!page) return c.body(null, 400)
@@ -157,12 +169,11 @@ router.get('/source/:owner/:repo/variables', async c => {
   const path = repoPath(c, 'source')
   const page = pageNumber(c)
   if (!path || !page) return c.body(null, 400)
-  const response = await github(c, `${path}/variables?per_page=30&page=${page}`)
+  const response = await github(c, `${path}/variables?per_page=${pageSize}&page=${page}`)
   if (!response.ok) return response
   const { variables, total_count } = await response.json<{ variables: RepoVariable[]; total_count: number }>()
   // Compute pagination before filtering. Unmanaged variables never cross the Worker boundary.
-  const hasNext = variables.length > 0 && ((page - 1) * 30 + variables.length < total_count
-    || response.headers.get('link')?.includes('rel="next"') === true)
+  const hasNext = hasNextPage(response, page, variables.length, total_count)
   const items: RepoVariable[] = []
   for (const { name, value, updated_at } of variables) {
     const kind = managed(name)
@@ -186,13 +197,80 @@ router.on(['POST', 'PATCH', 'DELETE'], '/source/:owner/:repo/variables/:name', a
     if (c.req.raw.body && (await c.req.text()).length > 0) return c.body(null, 400)
     return write(c, `${variables}/${name}`, 'DELETE')
   }
-  const data = await jsonFields(c, ['value'])
+  const data = await jsonFields(c, ['value'], c.req.method === 'PATCH' ? ['name'] : [])
   if (!data || !validValue(data.value, kind === prefix.Secret)) return c.body(null, 400)
-  const body = { name, value: data.value }
+  if (data.name !== undefined && managed(data.name) !== kind) return c.body(null, 400)
+  const body = { name: data.name ?? name, value: data.value }
   return c.req.method === 'POST'
     ? write(c, variables, 'POST', body)
     : write(c, `${variables}/${name}`, 'PATCH', body)
 })
+
+function validTimestamp(value: unknown) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value))
+}
+
+// Check the snapshot shown to the user immediately before writing. The GitHub
+// read and mutation are separate requests, so this is not an atomic lock.
+async function checkTarget(c: Ctx, path: string) {
+  const versions = c.req.queries('expected')
+  const expected = versions?.[0]
+  if (versions && (versions.length !== 1 || (expected !== 'absent' && !validTimestamp(expected)))) {
+    return c.body(null, 400)
+  }
+  if (c.req.method === 'DELETE' && (!expected || expected === 'absent')) return c.body(null, 400)
+  const existing = await github(c, path)
+  if (!existing.ok && existing.status !== 404) return existing
+  if (existing.headers.get('x-ratelimit-remaining') === '0') return c.body(null, 429)
+  if (expected === undefined) return existing.ok
+  if (expected === 'absent') return existing.ok ? c.body(null, 409) : false
+  if (!existing.ok) return c.body(null, 409)
+  const current = await existing.json<RepoSecret>().catch(() => null)
+  if (!current || !validTimestamp(current.updated_at)) return c.body(null, 502)
+  return current.updated_at === expected ? true : c.body(null, 409)
+}
+
+for (const collection of ['variables', 'secrets'] as const) {
+  const route = `/targets/:owner/:repo/${collection}`
+  router.get(route, async c => {
+    const path = repoPath(c, 'targets')
+    const page = pageNumber(c)
+    if (!path || !page) return c.body(null, 400)
+    const response = await github(c, `${path}/${collection}?per_page=${pageSize}&page=${page}`)
+    if (!response.ok) return response
+    const data = await response.json<{
+      total_count: number; secrets?: RepoSecret[]; variables?: RepoVariable[]
+    }>().catch(() => null)
+    const rows = data?.[collection]
+    if (!data || !Array.isArray(rows) || !Number.isSafeInteger(data.total_count)) return c.body(null, 502)
+    const items: (RepoSecret | RepoVariable)[] = []
+    for (const row of rows) {
+      if (typeof row?.name !== 'string' || !validName(row.name) || !validTimestamp(row.updated_at)) {
+        return c.body(null, 502)
+      }
+      const { name, updated_at } = row
+      if (collection === 'secrets') {
+        items.push({ name, updated_at })
+      } else {
+        if (!('value' in row) || typeof row.value !== 'string') return c.body(null, 502)
+        items.push({ name, updated_at, value: row.value })
+      }
+    }
+    return c.json({ items, hasNext: hasNextPage(response, page, rows.length, data.total_count) })
+  })
+
+  router.delete(`${route}/:name`, async c => {
+    const path = repoPath(c, 'targets')
+    const name = c.req.param('name')
+    if (!path || !validName(name) || (c.req.raw.body && (await c.req.arrayBuffer()).byteLength)) {
+      return c.body(null, 400)
+    }
+    const item = `${path}/${collection}/${name}`
+    const existing = await checkTarget(c, item)
+    if (typeof existing !== 'boolean') return existing
+    return write(c, item, 'DELETE')
+  })
+}
 
 router.put('/targets/:owner/:repo/variables/:name', async c => {
   const path = repoPath(c, 'targets')
@@ -200,12 +278,11 @@ router.put('/targets/:owner/:repo/variables/:name', async c => {
   const data = await jsonFields(c, ['value'])
   if (!path || !validName(name) || !data || !validValue(data.value, false)) return c.body(null, 400)
   const variables = `${path}/variables`
-  const existing = await github(c, `${variables}/${name}`)
-  if (!existing.ok && existing.status !== 404) return existing
-  if (existing.headers.get('x-ratelimit-remaining') === '0') return c.body(null, 429)
+  const existing = await checkTarget(c, `${variables}/${name}`)
+  if (typeof existing !== 'boolean') return existing
   const body = { name, value: data.value }
   // A 404 can also mean no repository access. Return any error from the create attempt.
-  return existing.ok
+  return existing
     ? write(c, `${variables}/${name}`, 'PATCH', body)
     : write(c, variables, 'POST', body)
 })
@@ -227,5 +304,10 @@ router.put('/targets/:owner/:repo/secrets/:name', async c => {
   // A libsodium sealed box adds a 32-byte ephemeral public key and a 16-byte MAC.
   if (!path || !validName(name) || !data || !keyId.test(data.key_id)
     || base64Length(data.encrypted_value) <= 48) return c.body(null, 400)
-  return write(c, `${path}/secrets/${name}`, 'PUT', data)
+  const item = `${path}/secrets/${name}`
+  if (c.req.query('expected') !== undefined) {
+    const existing = await checkTarget(c, item)
+    if (typeof existing !== 'boolean') return existing
+  }
+  return write(c, item, 'PUT', data)
 })

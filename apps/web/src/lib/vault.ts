@@ -44,10 +44,18 @@ export async function sealValue(vault: VaultKey, name: string, plaintext: string
   requireCrypto()
   if (!plaintext.length) throw new Error('请填写密钥内容。')
   if (plaintext.length > LIMIT) throw new Error(TOO_LARGE)
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const header = `${secretPrefix}${base64(iv)}:`
-  const bytes = encoder.encode(plaintext)
+  return sealBytes(vault, name, encoder.encode(plaintext))
+}
+
+// Renaming changes the authenticated name. Keep the plaintext in a disposable byte buffer.
+export async function resealValue(vault: VaultKey, oldName: string, newName: string, ciphertext: string): Promise<string> {
+  return sealBytes(vault, newName, await decrypt(vault, oldName, ciphertext))
+}
+
+async function sealBytes(vault: VaultKey, name: string, bytes: Uint8Array<ArrayBuffer>) {
   try {
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const header = `${secretPrefix}${base64(iv)}:`
     // Include the 16-byte GCM tag and Base64 padding in the GitHub variable size.
     if (header.length + 4 * Math.ceil((bytes.length + 16) / 3) > LIMIT) throw new Error(TOO_LARGE)
     const ciphertext = await crypto.subtle.encrypt(params(name, iv), vault, bytes)

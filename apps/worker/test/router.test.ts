@@ -133,6 +133,117 @@ describe('source vault key', () => {
   )
 })
 
+describe('repository configuration management', () => {
+  const updated_at = '2026-01-02T03:04:05Z'
+  const match = '?expected=' + encodeURIComponent(updated_at)
+  const secrets = base + '/repos/team/app/actions/secrets'
+  const variable = { name: 'PORT', updated_at, value: '22' }
+  const secret = { name: 'KEY', updated_at }
+
+  it('returns all target variables and only secret metadata with bounded pagination', async () => {
+    upstream.mockResolvedValueOnce(Response.json({
+      total_count: 32, variables: [{ ...variable, extra: 'hidden' }],
+    })).mockResolvedValueOnce(Response.json({
+      total_count: 1, secrets: [{ ...secret, value: 'hidden', encrypted_value: 'hidden', key_id: 'hidden' }],
+    }, { headers: { Link: '<https://invalid.example/>; rel="next"' } }))
+      .mockResolvedValueOnce(Response.json({ total_count: 0, secrets: [] }))
+    expect(await (await send(target + '/variables?page=2&per_page=1000')).json()).toEqual({
+      items: [variable], hasNext: true,
+    })
+    expect(await (await send(target + '/secrets')).json()).toEqual({ items: [secret], hasNext: true })
+    expect(await (await send(target + '/secrets?page=2')).json()).toEqual({ items: [], hasNext: false })
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([
+      variables + '?per_page=30&page=2', secrets + '?per_page=30&page=1', secrets + '?per_page=30&page=2',
+    ])
+  })
+
+  it.each([
+    ['variables', { ...variable, value: { hidden: true } }],
+    ['secrets', { ...secret, name: 'INVALID/NAME' }],
+    ['secrets', { name: 'KEY' }],
+  ] as const)('rejects malformed %s without exposing fields', async (collection, row) => {
+    upstream.mockResolvedValueOnce(Response.json({ total_count: 1, [collection]: [row] }))
+    const response = await send(target + '/' + collection)
+    expect(response.status).toBe(502)
+    expect(await response.text()).toBe('')
+  })
+
+  it('stops deletion when the timestamp is unavailable or the last read used the remaining quota', async () => {
+    upstream.mockResolvedValueOnce(Response.json({ name: 'KEY' }))
+      .mockResolvedValueOnce(Response.json(secret, { headers: { 'X-RateLimit-Remaining': '0' } }))
+    for (const status of [502, 429]) {
+      expect((await send(target + '/secrets/KEY' + match, 'DELETE')).status).toBe(status)
+    }
+    expect(upstream.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+  })
+
+  for (const [collection, url, row, body] of [
+    ['variables', variables, variable, { value: '8080' }],
+    ['secrets', secrets, secret, sealed],
+  ] as const) {
+    const path = `${target}/${collection}/${row.name}`
+    const item = `${url}/${row.name}`
+    it(`checks the selected ${collection} entry before creation, replacement and deletion`, async () => {
+      for (const [method, query, status, writeMethod] of [
+        ['PUT', '?expected=absent', 404, collection === 'variables' ? 'POST' : 'PUT'],
+        ['PUT', match, 200, collection === 'variables' ? 'PATCH' : 'PUT'],
+        ['DELETE', match, 200, 'DELETE'],
+      ] as const) {
+        upstream.mockClear().mockResolvedValueOnce(Response.json(row, { status }))
+          .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        const data = method === 'DELETE' ? undefined : body
+        const response = await send(path + query, method, data)
+        expect(response.status).toBe(204)
+        expect(await response.text()).toBe('')
+        expect(upstream).toHaveBeenNthCalledWith(1, item, expect.objectContaining({ method: 'GET' }))
+        const payload = data && collection === 'variables' ? { name: row.name, ...data } : data
+        expect(upstream).toHaveBeenNthCalledWith(2, writeMethod === 'POST' ? url : item, expect.objectContaining({
+          method: writeMethod, body: JSON.stringify(payload),
+        }))
+      }
+    })
+
+    it(`avoids stale ${collection} writes, including when access checks fail`, async () => {
+      for (const [method, query, status, expected] of [
+        ['PUT', '?expected=absent', 200, 409],
+        ['PUT', match, 200, 409],
+        ['PUT', match, 404, 409],
+        ['DELETE', match, 200, 409],
+        ['DELETE', match, 404, 409],
+        ['DELETE', match, 403, 403],
+        ['DELETE', match, 429, 429],
+      ] as const) {
+        upstream.mockClear().mockResolvedValueOnce(Response.json({
+          ...row, updated_at: '2026-02-01T00:00:00Z', extra: 'sensitive',
+        }, { status }))
+        const response = await send(path + query, method, method === 'DELETE' ? undefined : body)
+        expect(response.status).toBe(expected)
+        expect(await response.text()).toBe('')
+        expect(upstream).toHaveBeenCalledTimes(1)
+      }
+    })
+
+    it(`rejects malformed or unsafe ${collection} requests locally`, async () => {
+      const source = '/targets/ALICE/gh-sec/' + collection
+      for (const [method, invalidPath, data] of [
+        ['GET', source],
+        ['GET', target + '/' + collection + '?page=0'],
+        ['DELETE', source + '/' + row.name + match],
+        ['DELETE', target + '/' + collection + '/A%2FB' + match],
+        ['DELETE', path + match, {}],
+        ['DELETE', path],
+        ['DELETE', path + '?expected=absent'],
+        ['PUT', path + '?expected=', body],
+        ['PUT', path + '?expected=invalid', body],
+        ['PUT', path + match + '&expected=absent', body],
+      ] as const) {
+        expect((await send(invalidPath, method, data)).status).toBe(400)
+      }
+      expect(upstream).not.toHaveBeenCalled()
+    })
+  }
+})
+
 describe('restricted GitHub routes', () => {
   it('uses only session credentials and projects the allowed repository fields', async () => {
     const repo = { id: 1, full_name: 'team/app', private: true, archived: false, fork: false, language: 'Go' }
@@ -201,6 +312,27 @@ describe('restricted GitHub routes', () => {
   })
 
   it.each([
+    ['GHSEC_VAR_PORT', 'GHSEC_VAR_SERVER_PORT', '8080'],
+    ['GHSEC_SEC_KEY', 'GHSEC_SEC_SERVER_KEY', envelope],
+  ])('renames %s and updates its value in a single PATCH to the original path', async (old, name, value) => {
+    upstream.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    const response = await send(`${store}/${old}`, 'PATCH', { name, value })
+    expect(response.status).toBe(204)
+    expect(upstream).toHaveBeenCalledTimes(1)
+    expect(upstream).toHaveBeenCalledWith(`${configs}/${old}`, expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ name, value }),
+    }))
+  })
+
+  it('does not retry a rejected rename or expose upstream details', async () => {
+    upstream.mockResolvedValueOnce(Response.json({ message: 'sensitive' }, { status: 422 }))
+    const response = await send(store + '/GHSEC_SEC_KEY', 'PATCH', { name: 'GHSEC_SEC_TAKEN', value: envelope })
+    expect(response.status).toBe(422)
+    expect(await response.text()).toBe('')
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
     [200, 'PATCH', `${variables}/PORT`],
     [404, 'POST', variables],
   ] as const)('upserts after a %i existence check without exposing previous values', async (status, method, path) => {
@@ -249,6 +381,18 @@ describe('restricted GitHub routes', () => {
     ['GET', '/user'],
     ['DELETE', store + '/OTHER'],
     ['DELETE', store + '/GHSEC_VAR_GITHUB_TOKEN'],
+    ['PATCH', store + '/OTHER', { name: 'GHSEC_VAR_PORT', value: '22' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'OTHER', value: '22' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_VAR_GITHUB_PORT', value: '22' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_VAR_', value: '22' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_VAR_BAD/NAME', value: '22' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_SEC_PORT', value: '22' }],
+    ['PATCH', store + '/GHSEC_SEC_KEY', { name: 'GHSEC_VAR_KEY', value: envelope }],
+    ['PATCH', store + '/GHSEC_SEC_KEY', { name: 'GHSEC_SEC_NEW', value: 'plaintext' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: null, value: '22' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_VAR_NEW' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_VAR_NEW', value: '22', extra: 'hidden' }],
+    ['POST', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_VAR_NEW', value: '22' }],
     ['PATCH', store + '/GHSEC_SEC_NAME', { value: envelope.replace('v2', 'v9') }],
     ['POST', store + '/GHSEC_SEC_NAME', { value: 'ghsec:v2:bad:' + payload }],
     ['POST', store + '/GHSEC_SEC_NAME', { value: envelope + ':' }],

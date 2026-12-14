@@ -9,6 +9,7 @@ const target = `${base}/targets/${repo}`
 const source = 'alice/gh-sec'
 const variables = `${base}/source/${source}/variables`
 const empty = { items: [], hasNext: false }
+const updated = '2026-12-14T00:00:00Z'
 
 beforeEach(() => {
   vi.stubGlobal('fetch', request.mockReset())
@@ -68,6 +69,46 @@ describe('GitHub Actions API', () => {
     ])
   })
 
+  it('reads both kinds of repository configuration across pages, independently of the source', async () => {
+    const api = new GitHubApi('signed-in')
+    const secret = { name: 'PORT', updated_at: updated }
+    const variable = { ...secret, value: '8080' }
+    request
+      .mockResolvedValueOnce(Response.json({ items: [variable], hasNext: true }))
+      .mockResolvedValueOnce(Response.json(empty))
+      .mockResolvedValueOnce(Response.json({ items: [secret], hasNext: true }))
+      .mockResolvedValueOnce(Response.json(empty))
+    expect(await api.listTargetVariables(repo)).toEqual([variable])
+    expect(await api.listTargetSecrets(repo)).toEqual([secret])
+    await expect(api.listTargetVariables('owner/..')).rejects.toMatchObject({ status: 400 })
+    await expect(api.listTargetSecrets('owner/..')).rejects.toMatchObject({ status: 400 })
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      `${target}/variables?page=1`, `${target}/variables?page=2`,
+      `${target}/secrets?page=1`, `${target}/secrets?page=2`,
+    ])
+  })
+
+  it.each([['Variable', 'variables'], ['Secret', 'secrets']] as const)(
+    'deletes a %s only at its displayed revision', async (kind, resource) => {
+      const api = new GitHubApi('signed-in')
+      request.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      await expect(api.deleteTarget(repo, kind, 'PORT?x=1', updated)).rejects.toMatchObject({ status: 400 })
+      await api.deleteTarget(repo, kind, 'PORT', updated)
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request).toHaveBeenCalledWith(`${target}/${resource}/PORT?expected=${encodeURIComponent(updated)}`,
+        expect.objectContaining({ method: 'DELETE', body: undefined }))
+    },
+  )
+
+  it('surfaces a create conflict without falling back to an unguarded write', async () => {
+    const api = new GitHubApi('signed-in')
+    request.mockResolvedValueOnce(new Response(null, { status: 409 }))
+    await expect(api.upsertVariable(repo, 'PORT', '80', 'absent')).rejects.toMatchObject({ status: 409 })
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith(`${target}/variables/PORT?expected=absent`,
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ value: '80' }) }))
+  })
+
   it.each([
     ['createVariable', 'POST', source, 'GHSEC_VAR_PORT', variables],
     ['updateVariable', 'PATCH', source, 'GHSEC_VAR_PORT', variables],
@@ -80,6 +121,17 @@ describe('GitHub Actions API', () => {
     expect(request).toHaveBeenCalledWith(`${path}/${name}`, expect.objectContaining({
       method, headers: { 'X-GhSec-Session': 'signed-in', 'Content-Type': 'application/json' },
       body: JSON.stringify({ value: '8080' }),
+    }))
+  })
+
+  it('patches the original configuration with its new name and value in one request', async () => {
+    const api = new GitHubApi('signed-in')
+    request.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    await expect(api.updateVariable(source, 'GHSEC_VAR_PORT', '80', 'bad/name')).rejects.toMatchObject({ status: 400 })
+    await api.updateVariable(source, 'GHSEC_VAR_PORT', '80', 'GHSEC_VAR_WEB_PORT')
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith(`${variables}/GHSEC_VAR_PORT`, expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ name: 'GHSEC_VAR_WEB_PORT', value: '80' }),
     }))
   })
 

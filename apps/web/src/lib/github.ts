@@ -1,6 +1,7 @@
-import { validateName, validRepo, type Repository, type RepoVariable } from '../../../../shared/github'
+import { validateName, validRepo, type Repository, type RepoSecret, type RepoVariable } from '../../../../shared/github'
+import type { ConfigType } from './configs'
 import { importVaultKey } from './vault'
-export type { Repository, RepoVariable, GitHubUser } from '../../../../shared/github'
+export type { Repository, RepoSecret, RepoVariable, GitHubUser } from '../../../../shared/github'
 
 const errors: Record<number, string> = {
   0: '无法连接服务，请检查网络后重试。',
@@ -38,6 +39,10 @@ function configName(name: string) {
     throw new GitHubError(400, '配置名称不符合 GitHub 命名规则。')
   }
   return name
+}
+
+function targetName(name: string, expected?: string) {
+  return configName(name) + (expected === undefined ? '' : `?expected=${encodeURIComponent(expected)}`)
 }
 
 function pause(ms: number, signal?: AbortSignal) {
@@ -156,6 +161,14 @@ export class GitHubApi {
     return this.#pages<RepoVariable>(`${repoPath('source', repo)}/variables`)
   }
 
+  async listTargetVariables(repo: string) {
+    return this.#pages<RepoVariable>(`${repoPath('targets', repo)}/variables`)
+  }
+
+  async listTargetSecrets(repo: string) {
+    return this.#pages<RepoSecret>(`${repoPath('targets', repo)}/secrets`)
+  }
+
   async vaultKey(repo: string) {
     const response = await this.#request(`${repoPath('source', repo)}/vault-key`, 'POST')
     const { key } = await readJson<{ key: string }>(response)
@@ -166,21 +179,27 @@ export class GitHubApi {
     return this.#write('POST', `${repoPath('source', repo)}/variables/${configName(name)}`, { value })
   }
 
-  async updateVariable(repo: string, name: string, value: string) {
-    return this.#write('PATCH', `${repoPath('source', repo)}/variables/${configName(name)}`, { value })
+  async updateVariable(repo: string, name: string, value: string, newName?: string) {
+    const path = `${repoPath('source', repo)}/variables/${configName(name)}`
+    return this.#write('PATCH', path, newName === undefined ? { value } : { name: configName(newName), value })
   }
 
   async deleteVariable(repo: string, name: string) {
     return this.#write('DELETE', `${repoPath('source', repo)}/variables/${configName(name)}`)
   }
 
-  async upsertVariable(repo: string, name: string, value: string) {
-    return this.#write('PUT', `${repoPath('targets', repo)}/variables/${configName(name)}`, { value })
+  async deleteTarget(repo: string, kind: ConfigType, name: string, expected: string) {
+    const resource = kind === 'Secret' ? 'secrets' : 'variables'
+    return this.#write('DELETE', `${repoPath('targets', repo)}/${resource}/${targetName(name, expected)}`)
   }
 
-  async putSecret(repo: string, name: string, value: string) {
+  async upsertVariable(repo: string, name: string, value: string, expected?: string) {
+    return this.#write('PUT', `${repoPath('targets', repo)}/variables/${targetName(name, expected)}`, { value })
+  }
+
+  async putSecret(repo: string, name: string, value: string, expected?: string) {
     const path = `${repoPath('targets', repo)}/secrets`
-    const target = `${path}/${configName(name)}`
+    const target = `${path}/${targetName(name, expected)}`
     const { key, key_id } = await readJson<{ key: string; key_id: string }>(
       await this.#request(`${path}/public-key`),
     )

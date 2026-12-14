@@ -3,20 +3,22 @@ import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router'
 import { Alert, App as AntApp, Button, Dropdown, Modal, Spin } from 'antd'
 import { Login } from './components/Login'
 import {
-  BookMarked, ChevronDown, CircleHelp, ExternalLink, History as HistoryIcon,
+  BookMarked, ChevronDown, CircleHelp, ExternalLink, FolderGit2, History as HistoryIcon,
   Layers, LogOut, Send, ShieldCheck, SlidersHorizontal, X,
 } from 'lucide-react'
 import { loginError, logout, readSession, watchSession } from './lib/auth'
 import { GitHubApi, type GitHubUser, type Repository } from './lib/github'
-import { ensureCurrent, parseConfigs, saveConfig, sourceName, writable, type Config, type Store } from './lib/configs'
+import { ensureCurrent, parseConfigs, saveConfig, sourceName, writable, type Config } from './lib/configs'
 import { planWrites, runBatch, type Run, type Write } from './lib/batch'
+import { useIdleTimeout } from './lib/useIdleTimeout'
 import { EditorDialog, errorText, RemoveDialog } from './components/ConfigDialogs'
 import { ConfigPanel, RepoPanel } from './components/Selectors'
+import { RepositoryManager } from './components/RepositoryManager'
 import { ConfirmDialog, History, ReportDialog } from './components/Runs'
 
 interface Session {
   sessionId: string
-  api: Store
+  api: GitHubApi
   source: string
   user: GitHubUser
   controller: AbortController
@@ -25,6 +27,7 @@ interface Session {
 const pages = [
   { path: '/', title: '批量注入', icon: Layers, description: '选择配置项和目标仓库，批量写入 GitHub Actions Secrets 和 Variables。' },
   { path: '/configs', title: '配置管理', icon: SlidersHorizontal, description: '管理常用的 Variables 和加密保存的 Secrets，修改后可再次注入。' },
+  { path: '/repositories', title: '仓库管理', icon: FolderGit2, description: '直接管理单个仓库的 Actions Variables 和 Secrets，修改只影响所选仓库。' },
   { path: '/history', title: '注入记录', icon: HistoryIcon, description: '仅记录当前会话的仓库、配置名称和执行结果，刷新页面后清空。' },
 ]
 
@@ -88,7 +91,7 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
   const [repoNames, selectRepos] = useState<string[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState('')
+  const [loadError, setLoadError] = useState<{ message: string; repos: boolean }>()
   const [redirecting, setRedirecting] = useState(false)
   const writes = configNames.length * repoNames.length
   const running = useRef<AbortController | null>(null)
@@ -101,54 +104,31 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
 
   async function refresh(initial = false) {
     setLoading(true)
-    setLoadError('')
+    setLoadError(undefined)
+    const [repoList, variables] = await Promise.allSettled([api.listRepositories(), api.listVariables(source)])
+    setRepos(repoList.status === 'fulfilled' ? repoList.value : [])
     try {
-      const [repoList, variables] = await Promise.allSettled([api.listRepositories(), api.listVariables(source)])
-      setRepos(repoList.status === 'fulfilled' ? repoList.value : [])
+      if (repoList.status === 'rejected') throw repoList.reason
       if (variables.status === 'rejected') throw variables.reason
       const items = parseConfigs(variables.value)
       setConfigs(items)
-      if (repoList.status === 'rejected') throw repoList.reason
       const projects = repoList.value
       selectRepos(current => current.filter(name => projects.some(repo => repo.full_name === name && !writable(repo, source))))
       selectConfigs(current => current.filter(name => items.some(c => c.name === name)))
       if (!initial) void message.success('仓库和配置已刷新')
     } catch (err) {
-      setLoadError(errorText(err))
+      setLoadError({ message: errorText(err), repos: repoList.status === 'rejected' })
       setConfigs([])
       clear()
     } finally { setLoading(false) }
   }
 
   useEffect(() => { void refresh(true) }, [])
-  useEffect(() => {
-    if (!sensitive) return
-    let lastActivity = Date.now()
-    function expire() {
-      activeDraft.current = undefined
-      running.current?.abort()
-      setDialog(active => active?.type === 'edit' ? undefined : active)
-    }
-    function checkExpiry() {
-      if (Date.now() - lastActivity >= 600_000) expire()
-    }
-    function active() {
-      checkExpiry()
-      lastActivity = Date.now()
-    }
-    const timer = window.setInterval(checkExpiry, 5000)
-    window.addEventListener('pointerdown', active)
-    window.addEventListener('keydown', active)
-    window.addEventListener('pagehide', expire)
-    document.addEventListener('visibilitychange', checkExpiry)
-    return () => {
-      clearInterval(timer)
-      window.removeEventListener('pointerdown', active)
-      window.removeEventListener('keydown', active)
-      window.removeEventListener('pagehide', expire)
-      document.removeEventListener('visibilitychange', checkExpiry)
-    }
-  }, [sensitive])
+  useIdleTimeout(sensitive, () => {
+    activeDraft.current = undefined
+    running.current?.abort()
+    setDialog(active => active?.type === 'edit' ? undefined : active)
+  })
 
   useEffect(() => {
     const stop = () => controller.abort()
@@ -204,8 +184,10 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
         <div><h1>{page.title}</h1><p>{page.description}</p></div>
         <img src="./flow.svg" alt="" className="flow"/>
       </div>
-      {loadError && <Alert className="notice" type="error" showIcon title={loadError}
-        description={<>请确认配置仓库 <b>{source}</b> 已存在，且有权读写其 Actions Variables。
+      {loadError && <Alert className="notice" type="error" showIcon title={loadError.message}
+        description={loadError.repos ? '无法加载仓库列表，请检查 GitHub 授权后重试。' :
+          pathname === '/repositories' ? '暂时无法从配置库选择 Secret。仍可直接管理有权限的仓库。' :
+          <>请确认配置仓库 <b>{source}</b> 已存在，且有权读写其 Actions Variables。
           {source === user.login + '/gh-sec' && !repos.some(r => r.full_name.toLowerCase() === source.toLowerCase()) && <>
             {' '}<a href="https://github.com/new?name=gh-sec" target="_blank" rel="noopener noreferrer">新建 gh-sec 仓库 ↗</a>
           </>}</>}
@@ -232,6 +214,8 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
           </section>
         </>}/>
         <Route path="/configs" element={<div className="manage">{configPanel}</div>}/>
+        <Route path="/repositories" element={<RepositoryManager api={api} repos={repos} source={source}
+          configs={configs} loading={loading} refresh={() => void refresh()}/>}/>
         <Route path="/history" element={<History runs={runs} view={run => setDialog({ type: 'report', run })}/>}/>
         <Route path="*" element={<Navigate to="/" replace/>}/>
       </Routes>
@@ -245,12 +229,16 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
     </main>
     {dialog?.type === 'help' && <HelpDialog close={close} />}
     {dialog?.type === 'edit' && <EditorDialog close={close} item={dialog.item} save={async draft => {
-      const saved = await saveConfig(api, source, configs, draft, !!dialog.item)
+      const original = dialog.item
+      const saved = await saveConfig(api, source, configs, draft, original)
       if (activeDraft.current !== dialog) {
         void message.info('配置已保存，请刷新列表。')
         return
       }
-      setConfigs(dialog.item ? configs.map(item => item.name === saved.name ? saved : item) : [saved, ...configs])
+      setConfigs(original ? configs.map(item => item.name === original.name ? saved : item) : [saved, ...configs])
+      if (original && original.name !== saved.name) {
+        selectConfigs(names => names.map(name => name === original.name ? saved.name : name))
+      }
       close()
       void message.success('配置已保存')
     }}/>}
@@ -288,6 +276,7 @@ function HelpDialog({ close }: { close: () => void }) {
     <div className="fields">
       <p>在「配置管理」中添加配置。Variable 以明文保存，Secret 会在浏览器中自动加密。</p>
       <p>勾选配置与目标仓库，在确认窗口核对后写入。已写入的同名配置会被覆盖。</p>
+      <p>在「仓库管理」中直接修改或删除单个仓库的配置。GitHub 不返回 Secret 原文，可输入新值或从配置库选择 Secret 替换。</p>
       <p>登录后即可使用已保存的 Secret。刷新页面会保留登录状态，使用共享电脑时请点击头像退出登录。</p>
       <a href="https://github.com/dingshaohuax/gh-sec#readme" target="_blank" rel="noopener noreferrer">查看部署与使用说明 ↗</a>
     </div>

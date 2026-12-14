@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { importVaultKey, openValue, sealValue, verifyValue } from './vault'
+import { importVaultKey, openValue, resealValue, sealValue, verifyValue } from './vault'
 
 const name = 'DEMO'
 const key = btoa('0123456789abcdef0123456789abcdef')
@@ -54,6 +54,43 @@ describe('vault v2', () => {
     }
   })
 
+  it('renames with fresh IV and new authenticated name without decoding the plaintext', async () => {
+    const vault = await importVaultKey(key)
+    const text = '\uFEFF第一行 🔐\r\n \0第二行 \n'
+    const original = await sealValue(vault, name, text)
+    const decrypt = vi.spyOn(crypto.subtle, 'decrypt')
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode')
+    try {
+      const renamed = await resealValue(vault, name, 'NEW_NAME', original)
+      expect(decode).not.toHaveBeenCalled()
+      const bytes = new Uint8Array(await decrypt.mock.results[0]!.value)
+      expect(bytes).toEqual(new Uint8Array(new TextEncoder().encode(text).length))
+      expect(renamed.split(':')[2]).not.toBe(original.split(':')[2])
+      expect(await openValue(vault, 'NEW_NAME', renamed)).toBe(text)
+      await expect(openValue(vault, name, renamed)).rejects.toThrow(failure)
+    } finally {
+      decrypt.mockRestore()
+      decode.mockRestore()
+    }
+  })
+
+  it('rejects damaged data and wrong original names before encryption and clears bytes on failure', async () => {
+    const vault = await importVaultKey(key)
+    const encrypt = vi.spyOn(crypto.subtle, 'encrypt').mockRejectedValueOnce(new Error('failure'))
+    const decrypt = vi.spyOn(crypto.subtle, 'decrypt')
+    try {
+      await expect(resealValue(vault, 'OTHER', 'NEW_NAME', value)).rejects.toThrow(failure)
+      await expect(resealValue(vault, name, 'NEW_NAME', value.replace('fxVz', 'gxVz'))).rejects.toThrow(failure)
+      expect(encrypt).not.toHaveBeenCalled()
+      await expect(resealValue(vault, name, 'NEW_NAME', value)).rejects.toThrow('加密失败')
+      const bytes = new Uint8Array(await decrypt.mock.results.at(-1)!.value)
+      expect(bytes).toEqual(new Uint8Array(7))
+    } finally {
+      encrypt.mockRestore()
+      decrypt.mockRestore()
+    }
+  })
+
   it('rejects name swaps, wrong keys, plaintext, malformed and tampered envelopes', async () => {
     const vault = await importVaultKey(key)
     const other = await importVaultKey(btoa('x'.repeat(32)))
@@ -77,6 +114,9 @@ describe('vault v2', () => {
     const encrypted = await sealValue(vault, name, limit)
     expect(encrypted.length).toBe(49_150)
     expect(await openValue(vault, name, encrypted)).toBe(limit)
+    const renamed = await resealValue(vault, name, 'NEW_NAME', encrypted)
+    expect(renamed.length).toBe(encrypted.length)
+    expect(await openValue(vault, 'NEW_NAME', renamed)).toBe(limit)
     await expect(sealValue(vault, name, limit + 'a')).rejects.toThrow('48 KB')
     await expect(sealValue(vault, name, '')).rejects.toThrow('请填写密钥内容')
   })

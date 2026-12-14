@@ -1,6 +1,6 @@
 import { checkVariable, prefix, validateName } from '../../../../shared/github'
 import { type GitHubApi, type Repository, type RepoVariable } from './github'
-import { sealValue, verifyValue } from './vault'
+import { resealValue, sealValue, verifyValue } from './vault'
 
 export type ConfigType = 'Secret' | 'Variable'
 export type Config = { name: string; kind: ConfigType; value: string }
@@ -45,25 +45,36 @@ export async function ensureCurrent(api: Store, source: string, expected: Config
 }
 
 export async function saveConfig(
-  api: Store, source: string, configs: Config[], draft: Config, editing: boolean,
+  api: Store, source: string, configs: Config[], draft: Config, original?: Config,
 ) {
   const { name, kind, value } = draft
   validateName(name)
-  const existing = configs.find(item => item.name === name)
-  if (editing ? existing?.kind !== kind : !!existing) throw new Error('配置名称重复或类型已改变。')
-  if (!value.trim()) throw new Error('请填写配置值。')
+  if (original && (original.kind !== kind || !configs.some(item =>
+    item.name === original.name && item.kind === kind && item.value === original.value))) {
+    throw new Error('原配置已变化，请刷新列表后重试。')
+  }
+  if (name !== original?.name && configs.some(item => item.name === name)) {
+    throw new Error('配置名称已存在，请使用其他名称。')
+  }
+  const keepSecret = original && kind === 'Secret' && name !== original.name && value === ''
+  if (!keepSecret && !value.trim()) throw new Error('请填写配置值。')
   const saved = { name, kind, value }
   if (kind === 'Secret') {
     const key = await api.vaultKey(source)
-    // A different deployment may use a different root for the same repository.
-    const reference = existing ?? configs.find(item => item.kind === 'Secret')
-    if (reference) await verifyValue(key, reference.name, reference.value)
-    saved.value = await sealValue(key, name, value)
+    if (keepSecret) {
+      saved.value = await resealValue(key, original.name, name, original.value)
+    } else {
+      // A different deployment may use a different root for the same repository.
+      const reference = original ?? configs.find(item => item.kind === 'Secret')
+      if (reference) await verifyValue(key, reference.name, reference.value)
+      saved.value = await sealValue(key, name, value)
+    }
   } else {
     checkVariable(value)
   }
   await ensureCurrent(api, source, configs)
-  if (editing) await api.updateVariable(source, sourceName(saved), saved.value)
-  else await api.createVariable(source, sourceName(saved), saved.value)
+  if (!original) await api.createVariable(source, sourceName(saved), saved.value)
+  else if (name === original.name) await api.updateVariable(source, sourceName(original), saved.value)
+  else await api.updateVariable(source, sourceName(original), saved.value, sourceName(saved))
   return saved
 }
