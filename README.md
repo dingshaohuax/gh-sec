@@ -1,6 +1,6 @@
 # GhSec
 
-在浏览器中集中维护 GitHub Actions 配置，批量写入多个仓库的 **Secrets** 和 **Variables**。适合自用。前端由 Vite、React、React Router 和 Ant Design 构建，可部署到 GitHub Pages。Supabase 只处理 GitHub 登录，无需自建 API 或业务数据表。
+在浏览器中集中维护 GitHub Actions 配置，批量写入多个仓库的 **Secrets** 和 **Variables**。适合自用。前端由 Vite、React、React Router 和 Ant Design 构建。Supabase 只处理 GitHub 登录，无需自建 API 或业务数据表。
 
 ## 本地试用
 
@@ -17,7 +17,7 @@ pnpm dev
 
 1. 创建 Supabase 项目。在 [GitHub 登录提供方设置](https://supabase.com/docs/guides/auth/social-sign-in/auth-github) 中找到项目的 Callback URL，通常为 `https://<project-ref>.supabase.co/auth/v1/callback`。
 2. 在 GitHub [创建 OAuth App](https://github.com/settings/applications/new)。Homepage URL 填前端地址，Authorization callback URL 填上一步的 Supabase Callback URL。将 Client ID 和 Client Secret 填入 Supabase 的 GitHub 提供方并启用。Client Secret 只放在 Supabase。
-3. 在 Supabase Auth → URL Configuration 中设置 Site URL，并将本地和线上前端地址加入 [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls)。地址要包含实际端口、子路径和末尾的斜杠，不含 `#`。此仓库的默认地址为 `http://localhost:5173/` 和 `https://dingshaohuax.github.io/gh-sec/`。使用 Fork 或自定义域名时替换成自己的地址。
+3. 在 Supabase Auth → URL Configuration 中设置 Site URL，并将本地和线上前端地址加入 [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls)。地址要包含实际端口、子路径和末尾的斜杠，不含 `#`。本地默认地址为 `http://localhost:5173/`，线上请填写实际的站点地址。
 4. 在本地执行 `cp .env.example .env.local`，填入下表中的前端参数，重新启动 Vite。Supabase 项目设置中的 API URL 和 publishable key 可以公开使用。
 5. 确认登录账号下已有名为 `gh-sec` 的仓库，或者配置 `VITE_STORAGE_REPO` 指向自己有读写权限的仓库。点击页面右上角「GitHub 登录」，完成授权后会加载真实配置和仓库列表。真实会话默认不勾选任何项。
 
@@ -28,13 +28,6 @@ pnpm dev
 | `VITE_STORAGE_REPO` | 可选，格式为 `owner/repo`。留空时为当前 GitHub 用户的 `<login>/gh-sec`。固定后所有登录用户将尝试访问同一仓库，权限由 GitHub 决定 |
 
 **所有 `VITE_` 参数都按公开信息处理。** 不要填 GitHub Token、OAuth Client Secret、Supabase secret / service_role 密钥、SSH 私钥或主密码。
-
-## 发布到 GitHub Pages
-
-1. 在前端仓库的 Settings → Secrets and variables → Actions → Variables 下添加上述前端参数。只需两个 Supabase 参数即可使用默认配置仓库。
-2. 在 Settings → Pages 中选择 **GitHub Actions** 作为发布源。
-3. 将代码推送到 `main`，或手动运行 [Deploy gh-sec to Pages](.github/workflows/pages.yml)。工作流会安装锁定的依赖、运行测试、构建并发布 `dist/`。未设置登录参数时可以发布演示版。
-4. 从部署任务打开 Pages 链接，检查该地址与 Supabase 的跳转白名单一致。相对资源路径和 HashRouter 支持 Pages 子路径，无需服务端路由重写。
 
 修改前端参数后需重新构建。日常配置通过 GitHub API 实时读取和保存，无需重新部署。
 

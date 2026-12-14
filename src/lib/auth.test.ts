@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { isPublicKey } from './authConfig'
 
-const base = 'https://example.github.io/gh-sec/'
+const base = 'https://example.com/gh-sec/'
 const project = 'https://project.supabase.co'
 const publicKey = 'sb_publishable_mock_key'
 const jwt = (role: string) => 'header.' + btoa(JSON.stringify({ role })).replace(/=+$/, '') + '.mock'

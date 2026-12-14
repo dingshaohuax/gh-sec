@@ -317,7 +317,7 @@ function HelpDialog({ close, demo }: { close: () => void; demo: boolean }) {
       {!authConfigured && <>
         <p>在 Supabase Auth 中启用 GitHub 登录，将以下页面加入 Redirect URLs。</p>
         <code>{location.origin + location.pathname}</code>
-        <p>在本地 .env.local 或 Pages 仓库的 Actions Variables 中设置以下两项，重新启动或构建前端。</p>
+        <p>在本地 .env.local 或构建环境中设置以下两项，然后重新启动或构建前端。</p>
         <code>VITE_SUPABASE_URL<br/>VITE_SUPABASE_PUBLISHABLE_KEY</code>
       </>}
       <p>GitHub 登录会请求 <code>repo</code> 权限。请仅在可信站点授权。刷新后需重新登录。</p>
