@@ -271,7 +271,7 @@ describe('restricted GitHub routes', () => {
     ['PUT', target + '/secrets/KEY', { ...sealed, encrypted_value: 'plaintext' }],
     ['PUT', target + '/secrets/KEY', { ...sealed, encrypted_value: btoa('z'.repeat(48)) }],
     ['PUT', target + '/secrets/KEY', { ...sealed, encrypted_value: btoa('z'.repeat(49152 + 49)) }],
-  ] as const)('rejects invalid %s %s before any GitHub call', async (method, path, data) => {
+  ] as const)('rejects invalid %s %s before any GitHub call', async (method, path, data?: unknown) => {
     expect([400, 404]).toContain((await send(path, method, data)).status)
     expect(upstream).not.toHaveBeenCalled()
   })

@@ -48,7 +48,7 @@ async function start() {
   }
 }
 
-async function login(extra: Bindings = {}, response = token, profile = user) {
+async function login(extra: Bindings = {}, response: typeof token & { expires_in?: number } = token, profile = user) {
   const flow = await start()
   github.mockResolvedValueOnce(Response.json(response)).mockResolvedValueOnce(Response.json(profile))
   const result = await request(flow.callback, flow.browser, { ...env, ...extra })
