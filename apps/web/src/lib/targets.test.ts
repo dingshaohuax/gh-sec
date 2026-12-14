@@ -1,6 +1,6 @@
 import sodium from 'libsodium-wrappers'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Config } from './configs'
+import { configId, groupKey, sourceName, type Config } from './configs'
 import { GitHubApi } from './github'
 import { saveTarget, type TargetItem } from './targets'
 import { importVaultKey, sealValue } from './vault'
@@ -75,6 +75,32 @@ describe('repository configuration', () => {
     const body = JSON.parse(String(request.mock.calls[3]?.[1]?.body))
     const sealed = sodium.from_base64(body.encrypted_value, variant)
     expect(sodium.to_string(sodium.crypto_box_seal_open(sealed, publicKey, privateKey))).toBe(original)
+  })
+
+  it('chooses the requested group and checks its label when the library has repeated names', async () => {
+    const api = new GitHubApi('session')
+    const write = vi.spyOn(api, 'putSecret').mockResolvedValue(undefined)
+    const key = await importVaultKey(btoa('a'.repeat(32)))
+    vi.spyOn(api, 'vaultKey').mockResolvedValue(key)
+    const east = { id: 'A'.repeat(16), name: '上海' }
+    const north = { id: 'B'.repeat(16), name: '北京' }
+    const groups = [east, north]
+    async function makeSecret(group: string, value: string) {
+      const item = { ...draft, name: 'SERVER_SSH_KEY', group }
+      return { ...item, value: await sealValue(key, configId(item), value) }
+    }
+    const fromSecret = await makeSecret(north.id, 'north value')
+    const configs = [await makeSecret(east.id, 'east value'), fromSecret]
+    vi.spyOn(api, 'listVariables').mockResolvedValue([
+      ...configs.map(item => ({ name: sourceName(item), value: item.value, updated_at: updated })),
+      ...groups.map(group => ({ name: groupKey(group.id), value: group.name, updated_at: updated })),
+    ])
+    const change = { ...draft, fromSecret }
+    await expect(saveTarget(api, repo, change, secret, source, configs, [east, { ...north, name: '旧组名' }]))
+      .rejects.toThrow('已变化')
+    await saveTarget(api, repo, change, secret, source, configs, groups)
+    expect(write.mock.calls).toEqual([[repo, secret.name, 'north value', updated]])
+    expect(request).not.toHaveBeenCalled()
   })
 
   it('does not reuse a missing, changed, or invalid source Secret', async () => {

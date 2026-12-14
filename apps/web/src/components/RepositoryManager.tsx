@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Alert, App, Button, Empty, Input, Modal } from 'antd'
 import { BookMarked, FolderGit2, Pencil, Plus, Trash2 } from 'lucide-react'
-import { writable, type Config, type ConfigType } from '../lib/configs'
+import { writable, type Config, type ConfigType, type Group } from '../lib/configs'
 import type { GitHubApi, Repository } from '../lib/github'
 import { saveTarget, type TargetItem } from '../lib/targets'
 import { useIdleTimeout } from '../lib/useIdleTimeout'
@@ -12,6 +12,7 @@ type ManagerProps = {
   api: GitHubApi
   source: string
   configs: Config[]
+  groups: Group[]
   repos: Repository[]
   loading: boolean
   refresh: () => void
@@ -53,7 +54,7 @@ async function loadTarget(api: GitHubApi, name: string): Promise<TargetList> {
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', hour12: false })
 const filters = ['全部类型', 'Variable', 'Secret']
 
-function TargetPanel({ api, repo, source, configs, loading }: Omit<ManagerProps, 'repos' | 'refresh'> & { repo: Repository }) {
+function TargetPanel({ api, repo, source, configs, groups, loading }: Omit<ManagerProps, 'repos' | 'refresh'> & { repo: Repository }) {
   const { message } = App.useApp()
   const [list, setList] = useState<TargetList>()
   const [revision, setRevision] = useState(0)
@@ -116,14 +117,14 @@ function TargetPanel({ api, repo, source, configs, loading }: Omit<ManagerProps,
     {dialog?.type === 'view' && <Modal open centered title={dialog.item.name} onCancel={close} footer={null}>
       <Input.TextArea rows={6} readOnly value={dialog.item.value}/>
     </Modal>}
-    {dialog?.type === 'edit' && <EditorDialog item={dialog.item} close={close}
+    {dialog?.type === 'edit' && <EditorDialog groups={groups} item={dialog.item} close={close}
       target={{ repo, secrets: configs.filter(item => item.kind === 'Secret'), errors: list?.errors ?? {} }}
       save={async draft => {
         if (!list || list.errors[draft.kind]) throw new Error('未能读取该类型的配置，请刷新后重试。')
         if (!dialog.item && list.items.some(item => item.kind === draft.kind && item.name === draft.name)) {
           throw new Error('此仓库已有同名的 ' + draft.kind + '，请直接编辑。')
         }
-        await saveTarget(api, name, draft, dialog.item, source, configs)
+        await saveTarget(api, name, draft, dialog.item, source, configs, groups)
         completed('保存')
       }}/>}
     {dialog?.type === 'remove' && <RemoveDialog item={dialog.item} target={name} close={close} remove={async () => {

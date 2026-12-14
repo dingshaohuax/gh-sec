@@ -8,10 +8,11 @@ import {
 } from 'lucide-react'
 import { loginError, logout, readSession, watchSession } from './lib/auth'
 import { GitHubApi, type GitHubUser, type Repository } from './lib/github'
-import { ensureCurrent, parseConfigs, saveConfig, sourceName, writable, type Config } from './lib/configs'
-import { planWrites, runBatch, type Run, type Write } from './lib/batch'
+import { configId, ensureCurrent, parseLibrary, saveConfig, sourceName, writable, type Config, type Group } from './lib/configs'
+import { IncompleteGroupError, removeGroup, saveGroup } from './lib/groups'
+import { duplicateNames, planWrites, runBatch, type Run, type Write } from './lib/batch'
 import { useIdleTimeout } from './lib/useIdleTimeout'
-import { EditorDialog, errorText, RemoveDialog } from './components/ConfigDialogs'
+import { EditorDialog, errorText, GroupDialog, RemoveDialog, RemoveGroupDialog } from './components/ConfigDialogs'
 import { ConfigPanel, RepoPanel } from './components/Selectors'
 import { RepositoryManager } from './components/RepositoryManager'
 import { ConfirmDialog, History, ReportDialog } from './components/Runs'
@@ -25,13 +26,14 @@ interface Session {
 }
 
 const pages = [
-  { path: '/', title: '批量注入', icon: Layers, description: '选择配置项和目标仓库，批量写入 GitHub Actions Secrets 和 Variables。' },
-  { path: '/configs', title: '配置管理', icon: SlidersHorizontal, description: '管理常用的 Variables 和加密保存的 Secrets，修改后可再次注入。' },
+  { path: '/', title: '批量注入', icon: Layers, description: '选择配置组或单项配置，批量写入目标仓库的 GitHub Actions Secrets 和 Variables。' },
+  { path: '/configs', title: '配置管理', icon: SlidersHorizontal, description: '用配置组区分不同服务器。不同组可以使用相同的配置名称，注入时不加组名前缀。' },
   { path: '/repositories', title: '仓库管理', icon: FolderGit2, description: '直接管理单个仓库的 Actions Variables 和 Secrets，修改只影响所选仓库。' },
-  { path: '/history', title: '注入记录', icon: HistoryIcon, description: '仅记录当前会话的仓库、配置名称和执行结果，刷新页面后清空。' },
+  { path: '/history', title: '注入记录', icon: HistoryIcon, description: '仅记录当前会话的仓库、组名、配置名称和执行结果，刷新页面后清空。' },
 ]
 
-type Dialog = { type: 'edit'; item?: Config } |
+type Dialog = { type: 'edit'; item?: Config; group?: string } |
+  { type: 'group'; group?: Group } | { type: 'removeGroup'; group: Group } |
   { type: 'remove'; item: Config } | { type: 'run'; jobs: Write[] } |
   { type: 'report'; run: Run; retry?: boolean } | { type: 'help' }
 
@@ -86,16 +88,19 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
   const page = pages.find(p => p.path === pathname) ?? pages[0]!
   const [dialog, setDialog] = useState<Dialog>()
   const [configs, setConfigs] = useState<Config[]>([])
+  const [groups, setGroups] = useState<Group[]>([])
   const [repos, setRepos] = useState<Repository[]>([])
-  const [configNames, selectConfigs] = useState<string[]>([])
+  const [configIds, selectConfigs] = useState<string[]>([])
   const [repoNames, selectRepos] = useState<string[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<{ message: string; repos: boolean }>()
   const [redirecting, setRedirecting] = useState(false)
-  const writes = configNames.length * repoNames.length
+  const selected = configs.filter(c => configIds.includes(configId(c)))
+  const conflicts = duplicateNames(selected)
+  const writes = selected.length * repoNames.length
   const running = useRef<AbortController | null>(null)
-  const sensitive = dialog?.type === 'edit' || (dialog?.type === 'run' && dialog.jobs.some(job => job.kind === 'Secret'))
+  const sensitive = dialog?.type === 'edit' || dialog?.type === 'group' || (dialog?.type === 'run' && dialog.jobs.some(job => job.kind === 'Secret'))
   // A delayed save must not close a new dialog after an idle timeout.
   const activeDraft = useRef<Dialog | undefined>(undefined)
   useEffect(() => { activeDraft.current = dialog }, [dialog])
@@ -110,14 +115,16 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
     try {
       if (repoList.status === 'rejected') throw repoList.reason
       if (variables.status === 'rejected') throw variables.reason
-      const items = parseConfigs(variables.value)
+      const { configs: items, groups } = parseLibrary(variables.value)
+      setGroups(groups)
       setConfigs(items)
       const projects = repoList.value
       selectRepos(current => current.filter(name => projects.some(repo => repo.full_name === name && !writable(repo, source))))
-      selectConfigs(current => current.filter(name => items.some(c => c.name === name)))
+      selectConfigs(current => current.filter(id => items.some(c => configId(c) === id)))
       if (!initial) void message.success('仓库和配置已刷新')
     } catch (err) {
       setLoadError({ message: errorText(err), repos: repoList.status === 'rejected' })
+      setGroups([])
       setConfigs([])
       clear()
     } finally { setLoading(false) }
@@ -127,7 +134,7 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
   useIdleTimeout(sensitive, () => {
     activeDraft.current = undefined
     running.current?.abort()
-    setDialog(active => active?.type === 'edit' ? undefined : active)
+    setDialog(active => active?.type === 'edit' || active?.type === 'group' ? undefined : active)
   })
 
   useEffect(() => {
@@ -152,12 +159,10 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
     if (jobs.length) setDialog({ type: 'run', jobs })
   }
 
-  const configPanel = <ConfigPanel configs={configs} manage={pathname === '/configs'} selected={configNames}
-    onChange={selectConfigs} edit={item => {
-      if (loadError) void message.warning('请先重新加载仓库和配置。')
-      else setDialog({ type: 'edit', item })
-    }}
-    remove={item => setDialog({ type: 'remove', item })} refresh={() => void refresh()} loading={loading}/>
+  function openEditor(editor: Dialog) {
+    if (loadError) void message.warning('请先重新加载仓库和配置。')
+    else setDialog(editor)
+  }
 
   if (redirecting) return <div className="boot"><Spin size="large"/></div>
   return <>
@@ -195,27 +200,36 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
       <Routes>
         <Route path="/" element={<>
           <div className="columns">
-            {configPanel}
+            <ConfigPanel configs={configs} groups={groups} loading={loading} selected={configIds} onChange={selectConfigs}/>
             <RepoPanel repos={repos} source={source} selected={repoNames} onChange={selectRepos}
               loading={loading} refresh={() => void refresh()}/>
           </div>
+          {!!conflicts.length && <Alert className="conflict" type="warning" showIcon
+            title="所选配置存在同名项，请为每个名称只保留一份。"
+            description={conflicts.join('、')}/>}
           <section className="summary">
-            <div className="equation">已选 <b>{configNames.length}</b> 项配置 <X size={14}/>
+            <div className="equation">已选 <b>{configIds.length}</b> 项配置 <X size={14}/>
               <b>{repoNames.length}</b> 个仓库 <span className="sum">共 <b>{writes}</b> 次写入</span>
             </div>
             <div className="actions">
-              <Button type="text" className="clear" disabled={!configNames.length && !repoNames.length}
+              <Button type="text" className="clear" disabled={!configIds.length && !repoNames.length}
                 onClick={clear}>清空选择</Button>
-              <Button type="primary" icon={<Send size={16}/>} disabled={!writes || loading || !!loadError}
-                onClick={() => confirm(planWrites(repoNames, configs.filter(c => configNames.includes(c.name))))}>
+              <Button type="primary" icon={<Send size={16}/>} disabled={!writes || loading || !!loadError || !!conflicts.length}
+                onClick={() => confirm(planWrites(repoNames, selected, groups))}>
                 批量注入
               </Button>
             </div>
           </section>
         </>}/>
-        <Route path="/configs" element={<div className="manage">{configPanel}</div>}/>
+        <Route path="/configs" element={<div className="manage">
+          <ConfigPanel configs={configs} groups={groups} loading={loading} refresh={() => void refresh()}
+            edit={(item, group) => openEditor({ type: 'edit', item, group })}
+            editGroup={group => openEditor({ type: 'group', group })}
+            removeGroup={group => setDialog({ type: 'removeGroup', group })}
+            remove={item => setDialog({ type: 'remove', item })}/>
+        </div>}/>
         <Route path="/repositories" element={<RepositoryManager api={api} repos={repos} source={source}
-          configs={configs} loading={loading} refresh={() => void refresh()}/>}/>
+          configs={configs} groups={groups} loading={loading} refresh={() => void refresh()}/>}/>
         <Route path="/history" element={<History runs={runs} view={run => setDialog({ type: 'report', run })}/>}/>
         <Route path="*" element={<Navigate to="/" replace/>}/>
       </Routes>
@@ -228,25 +242,51 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
       </footer>
     </main>
     {dialog?.type === 'help' && <HelpDialog close={close} />}
-    {dialog?.type === 'edit' && <EditorDialog close={close} item={dialog.item} save={async draft => {
+    {dialog?.type === 'group' && <GroupDialog group={dialog.group} close={close} save={async (name, server) => {
+      try {
+        const { group, items } = await saveGroup(api, source, configs, groups, name, dialog.group, server)
+        if (activeDraft.current !== dialog) {
+          void message.info('配置组已保存，请刷新列表。')
+          return
+        }
+        setGroups(dialog.group ? groups.map(g => g.id === group.id ? group : g) : [group, ...groups])
+        if (items.length) setConfigs([...items, ...configs])
+        close()
+        void message.success(dialog.group ? '配置组已重命名' : '配置组已创建')
+      } catch (err) {
+        if (!(err instanceof IncompleteGroupError)) throw err
+        if (activeDraft.current === dialog) {
+          close()
+          await refresh(true)
+        }
+        void message.warning(err.message, 8)
+      }
+    }}/>}
+    {dialog?.type === 'removeGroup' && <RemoveGroupDialog group={dialog.group} close={close} remove={async () => {
+      await removeGroup(api, source, configs, groups, dialog.group)
+      setGroups(groups.filter(g => g.id !== dialog.group.id))
+      close()
+      void message.success('配置组已删除')
+    }}/>}
+    {dialog?.type === 'edit' && <EditorDialog groups={groups} initialGroup={dialog.group} close={close} item={dialog.item} save={async draft => {
       const original = dialog.item
-      const saved = await saveConfig(api, source, configs, draft, original)
+      const saved = await saveConfig(api, source, configs, draft, original, groups)
       if (activeDraft.current !== dialog) {
         void message.info('配置已保存，请刷新列表。')
         return
       }
-      setConfigs(original ? configs.map(item => item.name === original.name ? saved : item) : [saved, ...configs])
-      if (original && original.name !== saved.name) {
-        selectConfigs(names => names.map(name => name === original.name ? saved.name : name))
+      setConfigs(original ? configs.map(item => configId(item) === configId(original) ? saved : item) : [saved, ...configs])
+      if (original && configId(original) !== configId(saved)) {
+        selectConfigs(ids => ids.map(id => id === configId(original) ? configId(saved) : id))
       }
       close()
       void message.success('配置已保存')
     }}/>}
-    {dialog?.type === 'remove' && <RemoveDialog item={dialog.item} close={close} remove={async () => {
-      await ensureCurrent(api, source, configs)
+    {dialog?.type === 'remove' && <RemoveDialog item={dialog.item} groupName={groups.find(g => g.id === dialog.item.group)?.name} close={close} remove={async () => {
+      await ensureCurrent(api, source, configs, groups)
       await api.deleteVariable(source, sourceName(dialog.item))
-      setConfigs(configs.filter(item => item.name !== dialog.item.name))
-      selectConfigs(configNames.filter(name => name !== dialog.item.name))
+      setConfigs(configs.filter(item => configId(item) !== configId(dialog.item)))
+      selectConfigs(configIds.filter(id => id !== configId(dialog.item)))
       close()
       void message.success('配置已删除')
     }}/>}
@@ -254,7 +294,7 @@ function Workspace({ api, user, source, sessionId, controller, onInterrupted }: 
       execute={async (batch, progress) => {
         running.current = batch
         try {
-          await ensureCurrent(api, source, configs)
+          await ensureCurrent(api, source, configs, groups)
           const signal = AbortSignal.any([batch.signal, controller.signal])
           const results = await runBatch(api, dialog.jobs, configs, source, signal, progress)
           const run = { time: Date.now(), results }
@@ -275,6 +315,7 @@ function HelpDialog({ close }: { close: () => void }) {
     footer={<Button type="primary" onClick={close}>知道了</Button>}>
     <div className="fields">
       <p>在「配置管理」中添加配置。Variable 以明文保存，Secret 会在浏览器中自动加密。</p>
+      <p>新建「服务器」组可一次保存地址、端口和私钥。已有配置可以在编辑时移入空白组。组名不会写入目标仓库。</p>
       <p>勾选配置与目标仓库，在确认窗口核对后写入。已写入的同名配置会被覆盖。</p>
       <p>在「仓库管理」中直接修改或删除单个仓库的配置。GitHub 不返回 Secret 原文，可输入新值或从配置库选择 Secret 替换。</p>
       <p>登录后即可使用已保存的 Secret。刷新页面会保留登录状态，使用共享电脑时请点击头像退出登录。</p>

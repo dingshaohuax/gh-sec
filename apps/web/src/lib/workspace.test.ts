@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { planWrites, runBatch } from './batch'
+import { duplicateNames, planWrites, runBatch } from './batch'
 import {
-  type Config, type Store, checkVariable, ensureCurrent, parseConfigs, saveConfig, writable,
+  type Config, type Store, checkVariable, configId, ensureCurrent, parseConfigs, saveConfig, writable,
 } from './configs'
 import { GitHubError, type RepoVariable } from './github'
 import { importVaultKey, openValue, sealValue, type VaultKey } from './vault'
@@ -166,6 +166,59 @@ describe('shared configurations', () => {
 })
 
 describe('batch writes', () => {
+  const east = { id: 'A'.repeat(16), name: '上海' }
+  const north = { id: 'B'.repeat(16), name: '北京' }
+  const port = { ...host, name: 'SERVER_PORT', group: east.id, value: '2222' }
+  const ssh = { ...draft, name: 'SERVER_SSH_KEY', group: east.id }
+
+  it('blocks duplicate destinations in the selection and in a retry before any writes', async () => {
+    const api = mockStore()
+    const other = { ...ssh, group: north.id }
+    const selected = [port, ssh, other, { ...secret, name: port.name }]
+    expect(duplicateNames(selected)).toEqual([ssh.name, port.name])
+    expect(() => planWrites(repos, selected, [east, north])).toThrow('同名')
+    const jobs = [...planWrites(repos, [port, ssh], [east]), ...planWrites(repos, [other], [north])]
+    await expect(runBatch(api, jobs, selected, source, new AbortController().signal, vi.fn())).rejects.toThrow('同名')
+    expect(api.vaultKey).not.toHaveBeenCalled()
+    expect(api.putSecret).not.toHaveBeenCalled()
+    expect(api.upsertVariable).not.toHaveBeenCalled()
+  })
+
+  it('keeps each group on retries and reports while writing only unprefixed names', async () => {
+    const api = mockStore()
+    const sealed = { ...ssh, value: await sealValue(key, configId(ssh), ssh.value) }
+    const other = { ...ssh, group: north.id }
+    const configs = [
+      { ...port, group: north.id, value: '22' },
+      { ...other, value: await sealValue(key, configId(other), 'other key') },
+      port, sealed,
+    ]
+    const jobs = planWrites(repos, [port, sealed], [north, east])
+    const signal = new AbortController().signal
+    api.putSecret.mockRejectedValueOnce(new GitHubError(403))
+    const results = await runBatch(api, jobs, configs, source, signal, vi.fn())
+    expect(results.every(r => r.group === east.id && r.groupName === east.name)).toBe(true)
+    const retry = await runBatch(api, results.filter(r => r.status === 'failed'), configs, source, signal, vi.fn())
+    expect(retry).toEqual([{ ...jobs[1], status: 'success' }])
+    expect(api.putSecret.mock.calls).toEqual([...repos, repos[0]].map(repo => [repo, ssh.name, ssh.value]))
+    expect(api.upsertVariable.mock.calls).toEqual(repos.map(repo => [repo, port.name, port.value]))
+    const log = JSON.stringify([jobs, results, retry])
+    for (const value of [sealed.value, port.value, 'demo-only-sensitive']) expect(log).not.toContain(value)
+  })
+
+  it('refuses to substitute another same-named group secret before writing the port', async () => {
+    const api = mockStore()
+    const other = { ...ssh, group: north.id }
+    const swapped = { ...ssh, value: await sealValue(key, configId(other), 'other key') }
+    const jobs = planWrites(repos, [port, ssh], [east])
+    for (const item of [other, swapped]) {
+      await expect(runBatch(api, jobs, [port, item], source, new AbortController().signal, vi.fn()))
+        .rejects.toThrow(/已更改|密文/)
+    }
+    expect(api.upsertVariable).not.toHaveBeenCalled()
+    expect(api.putSecret).not.toHaveBeenCalled()
+  })
+
   it('only gives decrypted values to putSecret and keeps plans, progress and results value-free', async () => {
     const api = mockStore()
     const configs = [secret, host]

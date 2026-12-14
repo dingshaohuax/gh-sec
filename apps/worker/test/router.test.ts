@@ -288,13 +288,44 @@ describe('restricted GitHub routes', () => {
     expect(await (await send(store)).json()).toEqual({ items: [secret], hasNext: false })
   })
 
-  it.each(['unencrypted', 'ghsec:v2:bad:payload'])('does not return malformed source secrets (%s)', async value => {
+  it('reads group metadata and members but ignores unrelated prefixes and invalid grouped names', async () => {
+    const items = [
+      { name: 'GHSEC_GROUP_0123456789ABCDEF', value: '北京' },
+      { name: 'GHSEC_GVAR_0123456789ABCDEF_SERVER_PORT', value: '22' },
+      { name: 'GHSEC_GSEC_0123456789ABCDEF_SERVER_SSH_KEY', value: envelope },
+    ]
+    upstream.mockResolvedValueOnce(Response.json({ total_count: 6, variables: [
+      ...items, { name: 'GHSEC_GROUP_TEST', value: 'unmanaged' },
+      { name: 'GHSEC_GSEC_0123456789ABCDEF_GITHUB_RESERVED', value: 'unmanaged' },
+      { name: 'GHSEC_GSEC_0123456789ABCDEF_UNSUPPORTED', value: 'ghsec:v9:unsupported' },
+    ] }))
+    expect(await (await send(store)).json()).toEqual({ items, hasNext: false })
+  })
+
+  it.each([
+    ['GHSEC_SEC_KEY', 'unencrypted'], ['GHSEC_SEC_KEY', 'ghsec:v2:bad:payload'],
+    ['GHSEC_GSEC_0123456789ABCDEF_KEY', 'unencrypted'],
+  ])('does not return malformed source secrets (%s)', async (name, value) => {
     upstream.mockResolvedValueOnce(Response.json({
-      total_count: 1, variables: [{ name: 'GHSEC_SEC_KEY', value }],
+      total_count: 1, variables: [{ name, value }],
     }))
     const response = await send(store)
     expect(response.status).toBe(422)
     expect(await response.text()).toBe('')
+  })
+
+  it('checks even hidden group members on later pages before deleting a group', async () => {
+    const name = 'GHSEC_GROUP_0123456789ABCDEF'
+    const first = { total_count: 31, variables: [{ name, value: '上海' }] }
+    const hidden = { name: 'GHSEC_GSEC_0123456789ABCDEF_KEY', value: 'ghsec:v9:unsupported' }
+    upstream.mockResolvedValueOnce(Response.json(first))
+      .mockResolvedValueOnce(Response.json({ total_count: 31, variables: [hidden] }))
+    expect((await send(store + '/' + name, 'DELETE')).status).toBe(409)
+    expect(upstream).toHaveBeenCalledTimes(2)
+    upstream.mockResolvedValueOnce(Response.json({ ...first, total_count: 1 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    expect((await send(store + '/' + name, 'DELETE')).status).toBe(204)
+    expect(upstream).toHaveBeenLastCalledWith(configs + '/' + name, expect.objectContaining({ method: 'DELETE' }))
   })
 
   it.each([
@@ -302,6 +333,10 @@ describe('restricted GitHub routes', () => {
     ['PATCH', 'GHSEC_SEC_KEY', envelope],
     ['PATCH', 'GHSEC_VAR_PORT', '22'],
     ['DELETE', 'GHSEC_SEC_KEY', undefined],
+    ['POST', 'GHSEC_GROUP_0123456789ABCDEF', '阿里云 · 北京'],
+    ['PATCH', 'GHSEC_GROUP_0123456789ABCDEF', '上海'],
+    ['POST', 'GHSEC_GVAR_0123456789ABCDEF_SERVER_PORT', '2222'],
+    ['POST', 'GHSEC_GSEC_0123456789ABCDEF_SERVER_SSH_KEY', envelope],
   ] as const)('limits source %s to managed names and strips the response', async (method, name, value) => {
     upstream.mockResolvedValueOnce(Response.json({ hidden: 'ignored' }, { status: 201 }))
     const result = await send(`${store}/${name}`, method, value && { value })
@@ -314,6 +349,9 @@ describe('restricted GitHub routes', () => {
   it.each([
     ['GHSEC_VAR_PORT', 'GHSEC_VAR_SERVER_PORT', '8080'],
     ['GHSEC_SEC_KEY', 'GHSEC_SEC_SERVER_KEY', envelope],
+    ['GHSEC_VAR_PORT', 'GHSEC_GVAR_0123456789ABCDEF_SERVER_PORT', '22'],
+    ['GHSEC_GVAR_0123456789ABCDEF_SERVER_PORT', 'GHSEC_GVAR_FEDCBA9876543210_SERVER_PORT', '2022'],
+    ['GHSEC_GSEC_0123456789ABCDEF_KEY', 'GHSEC_SEC_KEY', envelope],
   ])('renames %s and updates its value in a single PATCH to the original path', async (old, name, value) => {
     upstream.mockResolvedValueOnce(new Response(null, { status: 204 }))
     const response = await send(`${store}/${old}`, 'PATCH', { name, value })
@@ -402,6 +440,16 @@ describe('restricted GitHub routes', () => {
     ['POST', store + '/GHSEC_SEC_NAME', { value: 'plaintext' }],
     ['POST', store + '/GHSEC_VAR_NAME', { value: envelope }],
     ['POST', store + '/GHSEC_VAR_NAME', { value: '-----BEGIN OPENSSH PRIVATE KEY-----' }],
+    ['POST', store + '/GHSEC_GROUP_0123456789ABCDEF', { value: 'first\nsecond' }],
+    ['PATCH', store + '/GHSEC_GROUP_0123456789ABCDEF', { name: 'GHSEC_GROUP_FEDCBA9876543210', value: 'Test' }],
+    ['PATCH', store + '/GHSEC_GROUP_0123456789ABCDEF', { name: 'GHSEC_VAR_PORT', value: '22' }],
+    ['POST', store + '/GHSEC_GVAR_SHORT_SERVER_PORT', { value: '22' }],
+    ['POST', store + '/GHSEC_GVAR_0123456789ABCDEF_GITHUB_PORT', { value: '22' }],
+    ['POST', store + '/GHSEC_GVAR_0123456789ABCDEF_SERVER_PORT', { value: '65536' }],
+    ['PATCH', store + '/GHSEC_VAR_PORT', { name: 'GHSEC_GVAR_0123456789ABCDEF_SERVER_PORT', value: '0' }],
+    ['PATCH', store + '/GHSEC_GVAR_0123456789ABCDEF_PORT', { name: 'GHSEC_SEC_PORT', value: envelope }],
+    ['POST', store + '/GHSEC_GSEC_0123456789ABCDEF_NAME', { value: 'plaintext' }],
+    ['POST', store + '/GHSEC_GVAR_0123456789ABCDEF_NAME', { value: envelope }],
     ['PUT', '/targets/ALICE/GH-SEC/variables/PORT', { value: '22' }],
     ['PUT', '/targets/alice/gh-sec.git/secrets/KEY', sealed],
     ['PUT', target + '/variables/PORT', { value: '文'.repeat(16385) }],

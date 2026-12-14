@@ -49,9 +49,18 @@ pnpm -F gh-sec-worker exec wrangler secret put GITHUB_CLIENT_SECRET
 pnpm -F gh-sec-worker exec wrangler secret put SESSION_SECRET
 ```
 
-### 可选的自动部署
+### 使用 Cloudflare Workers Builds 自动部署
 
-[GitHub Actions 工作流](.github/workflows/worker.yml) 会进行测试、构建和 Workers 部署预检。若要从 `main` 发布，在仓库 **Settings → Secrets and variables → Actions** 中配置 Repository variable `CLOUDFLARE_ACCOUNT_ID` 及 Repository secret `CLOUDFLARE_API_TOKEN`，令牌需要目标账户的 Workers Scripts 编辑权限。未设置账户 ID 时自动跳过发布。也可以手动运行工作流。
+在 Cloudflare 控制台的 **Workers & Pages → gh-sec → 设置 → 构建** 中连接 GitHub 仓库，按下表配置 [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)。
+
+| 设置 | 值 |
+| --- | --- |
+| 生产分支 | `main` |
+| 根目录 | `apps/worker` |
+| 构建命令 | `pnpm -w run test && pnpm -w run build` |
+| 部署命令 | `pnpm run deploy` |
+
+推送到 `main` 后，Cloudflare 会先运行前端和 Worker 的单元测试，再进行类型检查和前端构建。全部通过后才会部署 Worker 和静态资源。
 
 ## 本地开发
 
@@ -82,13 +91,15 @@ pnpm dev
 
 ### 配置管理与批量注入
 
-- 在「配置管理」新建或编辑 Variable 和 Secret。名称自动转成大写，两种类型之间也不能重名。编辑时可改名、替换值或同时修改两者，类型保持不变。仅修改 Secret 名称时，将「替换密钥」留空即可，浏览器会用新名称重新加密原值。
+- 在「配置管理」点击「新建组」。选择「服务器」可一次创建 `SERVER_IP` 和 `SERVER_PORT` 两个 Variable，以及 `SERVER_SSH_KEY` 这个 Secret。端口默认 `22`，可改为 1 到 65535 的整数。选择「空白组」可自行添加配置。组名支持中文，组内配置移出或删除后可删除空组。
+- 旧配置保留在「未分组」。编辑时可改名、换组或替换值，类型保持不变。仅移动或改名时，将「替换密钥」留空，浏览器会重新加密原值。名称自动转为大写，组内的 Variable 和 Secret 不能重名，不同组可使用相同名称。
+- 例如两台服务器各建一组，分两批选取各自的组和目标仓库。工作流统一读取 `${{ vars.SERVER_IP }}`、`${{ vars.SERVER_PORT }}` 和 `${{ secrets.SERVER_SSH_KEY }}`。组名不会写入目标。向同一仓库再次注入另一组会覆盖同名同类型项。
 - 修改名称或删除源配置不会改动已注入的仓库。再次注入将使用新名称，旧配置会保留。请检查工作流中的引用，确认不再需要旧配置后可到「仓库管理」删除。
 - 登录后即可保存和注入 Secret，无需再输入密码。保存后列表和编辑框都不显示原文。批量写入前会先校验选中的全部 Secret，密钥不匹配时整个批次都不会写入。
-- 在「批量注入」筛选并勾选配置和仓库。「全选」作用于当前筛选结果，改变筛选条件会保留之前的选择。配置仓库、归档仓库和已知只读仓库不可勾选。
+- 在「批量注入」按组名或配置名称搜索，可选整组或单项。组勾选框和「全选」只作用于当前筛选结果，改变筛选条件会保留之前的选择。所选配置中出现同名项时须先取消重复选择。配置仓库、归档仓库和已知只读仓库不可勾选。
 - 核对确认窗口中的所有目标。已有的同名同类型项会被覆盖，已写入的项无法自动回滚。写入按顺序执行，可在当前项结束后停止，在结果窗口重试未成功项。授权失效或触发限流时停止后续写入。
 - 10 分钟未操作会关闭未保存的配置编辑窗口，并停止含 Secret 的批次中后续的写入。已经发出的请求仍可能完成。
-- 「注入记录」只在本次页面会话内保留仓库名、配置名和执行结果，不记录值。刷新网页会清空记录，有效的 GitHub 登录仍会保留。使用共享电脑后请退出登录。
+- 「注入记录」只在本次页面会话内保留仓库名、来源组、配置名和执行结果，不记录值。刷新网页会清空记录，有效的 GitHub 登录仍会保留。使用共享电脑后请退出登录。
 
 「配置管理」仅管理配置仓库中带专用前缀的 **Actions Variables**。前缀区分存储类型，避免误改仓库已有的变量。写入目标时会移除前缀。
 
@@ -97,6 +108,8 @@ pnpm dev
 | Variable · `SERVER_HOST` | `GHSEC_VAR_SERVER_HOST`，明文 | Variable · `SERVER_HOST` |
 | Variable · `SERVER_PORT` | `GHSEC_VAR_SERVER_PORT`，明文 | Variable · `SERVER_PORT` |
 | Secret · `MAIN_SERVER_SSH_KEY` | `GHSEC_SEC_MAIN_SERVER_SSH_KEY`，密文 | Secret · `MAIN_SERVER_SSH_KEY` |
+
+每个组使用一个 `GHSEC_GROUP_<ID>` 变量保存组名。组内配置以 `GHSEC_GVAR_<ID>_<名称>` 和 `GHSEC_GSEC_<ID>_<名称>` 保存，Secret 的密文绑定组 ID 和配置名。改组名不影响组 ID。创建服务器组会依次写入组名和三项配置，中断后请刷新并补齐缺少的项目。
 
 已有的无前缀变量不会自动导入配置库。可以在页面中按原名新建对应配置。GitHub 的 [Variables API](https://docs.github.com/en/rest/actions/variables) 支持读取原值，[Secrets API](https://docs.github.com/en/rest/actions/secrets) 只支持读取元数据。无法从已存在的 GitHub Secret 反向导入私钥。
 

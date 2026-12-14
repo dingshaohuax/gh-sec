@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import {
-  checkVariable, prefix, secretPrefix, splitSecret, validateName, validRepo,
+  checkVariable, parseSourceName, secretPrefix, splitSecret, validateGroupName, validateName, validatePort, validRepo,
   type Repository, type RepoSecret, type RepoVariable,
 } from '../../../shared/github'
 import type { WorkerEnvironment } from './env'
@@ -34,8 +34,10 @@ function validName(name: string) {
 }
 
 function managed(name: string) {
-  for (const start of Object.values(prefix)) {
-    if (name.startsWith(start) && validName(name.slice(start.length))) return start
+  try {
+    return parseSourceName(name)
+  } catch {
+    return undefined
   }
 }
 
@@ -49,14 +51,16 @@ function base64Length(input: unknown) {
   }
 }
 
-function validValue(value: unknown, secret: boolean): value is string {
+function validValue(value: unknown, { kind, name }: { kind: 'Group' | 'Variable' | 'Secret'; name?: string }): value is string {
   if (typeof value !== 'string' || value.length > limit) return false
-  if (secret) {
+  if (kind === 'Secret') {
     const sealed = splitSecret(value)
     return !!sealed && base64Length(sealed.iv) === 12 && base64Length(sealed.payload) > 16
   }
   try {
-    checkVariable(value)
+    if (kind === 'Group') validateGroupName(value)
+    else if (name === 'SERVER_PORT') validatePort(value)
+    else checkVariable(value)
     return true
   } catch {
     return false
@@ -176,30 +180,53 @@ router.get('/source/:owner/:repo/variables', async c => {
   const hasNext = hasNextPage(response, page, variables.length, total_count)
   const items: RepoVariable[] = []
   for (const { name, value, updated_at } of variables) {
-    const kind = managed(name)
+    const kind = managed(name)?.kind
     if (!kind) continue
     // Unsupported encrypted formats must not block access to other entries.
-    if (kind === prefix.Secret && typeof value === 'string' && value.startsWith('ghsec:')
+    if (kind === 'Secret' && typeof value === 'string' && value.startsWith('ghsec:')
       && !value.startsWith(secretPrefix)) continue
-    if (!validValue(value, kind === prefix.Secret)) return c.body(null, 422)
+    // Allow existing values to be read and corrected even if a port was stored in a different format.
+    if (!validValue(value, { kind })) return c.body(null, 422)
     items.push({ name, value, updated_at })
   }
   return c.json({ items, hasNext })
 })
 
+// The browser's list omits unsupported ciphertext versions. Check raw membership before deleting a label.
+async function checkEmptyGroup(c: Ctx, path: string, id: string) {
+  for (let page = 1; ; page++) {
+    const response = await github(c, `${path}?per_page=${pageSize}&page=${page}`)
+    if (!response.ok) return response
+    const data = await response.json<{ variables: RepoVariable[]; total_count: number }>().catch(() => null)
+    if (!data || !Array.isArray(data.variables) || !Number.isSafeInteger(data.total_count)) return c.body(null, 502)
+    for (const variable of data.variables) {
+      const entry = managed(variable.name)
+      if (entry && entry.kind !== 'Group' && entry.group === id) return c.body(null, 409)
+    }
+    if (response.headers.get('x-ratelimit-remaining') === '0') return c.body(null, 429)
+    if (!hasNextPage(response, page, data.variables.length, data.total_count)) return
+  }
+}
+
 router.on(['POST', 'PATCH', 'DELETE'], '/source/:owner/:repo/variables/:name', async c => {
   const path = repoPath(c, 'source')
   const name = c.req.param('name')
-  const kind = managed(name)
-  if (!path || !kind) return c.body(null, 400)
+  const original = managed(name)
+  if (!path || !original) return c.body(null, 400)
   const variables = `${path}/variables`
   if (c.req.method === 'DELETE') {
     if (c.req.raw.body && (await c.req.text()).length > 0) return c.body(null, 400)
+    if (original.kind === 'Group') {
+      const error = await checkEmptyGroup(c, variables, original.id)
+      if (error) return error
+    }
     return write(c, `${variables}/${name}`, 'DELETE')
   }
   const data = await jsonFields(c, ['value'], c.req.method === 'PATCH' ? ['name'] : [])
-  if (!data || !validValue(data.value, kind === prefix.Secret)) return c.body(null, 400)
-  if (data.name !== undefined && managed(data.name) !== kind) return c.body(null, 400)
+  if (!data) return c.body(null, 400)
+  const next = data.name === undefined ? original : managed(data.name)
+  if (!next || next.kind !== original.kind || (next.kind === 'Group' && data.name !== undefined)
+    || !validValue(data.value, next)) return c.body(null, 400)
   const body = { name: data.name ?? name, value: data.value }
   return c.req.method === 'POST'
     ? write(c, variables, 'POST', body)
@@ -276,7 +303,7 @@ router.put('/targets/:owner/:repo/variables/:name', async c => {
   const path = repoPath(c, 'targets')
   const name = c.req.param('name')
   const data = await jsonFields(c, ['value'])
-  if (!path || !validName(name) || !data || !validValue(data.value, false)) return c.body(null, 400)
+  if (!path || !validName(name) || !data || !validValue(data.value, { kind: 'Variable' })) return c.body(null, 400)
   const variables = `${path}/variables`
   const existing = await checkTarget(c, `${variables}/${name}`)
   if (typeof existing !== 'boolean') return existing

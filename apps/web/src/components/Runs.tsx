@@ -48,13 +48,24 @@ export function ReportDialog({ run, close, retry }: {
       <Totals results={run.results}/>
       <div className="result-list">
         {run.results.map(r => <div key={r.repo + ':' + r.name}>
-          <span>{r.repo} <code>{r.name}</code></span>
+          <span>{r.repo} · {r.groupName ?? '未分组'} / <code>{r.name}</code></span>
           <span className={r.status}>{r.status === 'success' ? '成功' : r.status === 'failed' ? '失败' : '未执行'}</span>
           {r.message && <small>{r.message}</small>}
         </div>)}
       </div>
     </div>
   </Modal>
+}
+
+function Sources({ jobs }: { jobs: Write[] }) {
+  const groups = new Map<string | undefined, string[]>()
+  for (const { groupName, name, kind } of jobs) {
+    const names = groups.get(groupName) ?? []
+    names.push(name + ' (' + kind + ')')
+    groups.set(groupName, names)
+  }
+  return <>{[...groups].map(([group, names]) =>
+    <small key={group ?? ''}><b>{group ?? '未分组'}</b> · {names.join('、')}</small>)}</>
 }
 
 export function ConfirmDialog({ jobs, repos, close, execute }: {
@@ -67,6 +78,8 @@ export function ConfirmDialog({ jobs, repos, close, execute }: {
   const [error, setError] = useState('')
   const controller = useRef<AbortController | null>(null)
   const targets = new Set(jobs.map(j => j.repo))
+  const serverGroups = new Set(jobs.filter(job => ['SERVER_IP', 'SERVER_PORT', 'SERVER_SSH_KEY'].includes(job.name))
+    .map(job => job.group))
   const hasPublic = repos.some(r => !r.private && targets.has(r.full_name))
   async function submit() {
     if (controller.current) return
@@ -89,9 +102,10 @@ export function ConfirmDialog({ jobs, repos, close, execute }: {
       <div className="result-list">
         {[...targets].map(repo => <div key={repo}>
           <b>{repo}</b>
-          <small>{jobs.filter(j => j.repo === repo).map(j => j.name + ' (' + j.kind + ')').join('、')}</small>
+          <Sources jobs={jobs.filter(j => j.repo === repo)}/>
         </div>)}
       </div>
+      {serverGroups.size > 1 && <Alert showIcon type="warning" title="服务器配置来自不同组，请核对地址、端口和私钥是否匹配。"/>}
       <Alert showIcon type="warning" title={(hasPublic ? '目标包含公开仓库。' : '') + '同名同类型的值会被覆盖，已写入的项无法自动回滚。请确认目标仓库及其工作流可信。'}/>
       {busy && <Progress percent={Math.round(done / jobs.length * 100)} format={() => done + '/' + jobs.length}/>}
       {error && <Alert showIcon type="error" title={error}/>}
