@@ -34,7 +34,7 @@ export function Login({ configured, error }: { configured?: boolean; error: stri
           ? <button className="setup-link" onClick={() => setSetup(true)}>登录尚未配置，查看接入步骤 <ArrowUpRight size={14}/></button>
           : <div className="scope">登录时将请求 GitHub 的 <code>repo</code> 权限</div>}
       </section>
-      <div className="login-foot"><ShieldCheck size={16}/>主密码和私钥原文仅在浏览器内使用</div>
+      <div className="login-foot"><ShieldCheck size={16}/>Secret 在浏览器中加密后保存</div>
     </div>
     <Modal open={setup} centered title="配置 GitHub 登录" onCancel={() => setSetup(false)}
       footer={<Button type="primary" onClick={() => setSetup(false)}>知道了</Button>}>
@@ -50,8 +50,9 @@ export function Login({ configured, error }: { configured?: boolean; error: stri
           <Typography.Text copyable={{ text: callback }}><code>{callback}</code></Typography.Text>
         </div>
         <p>{local ? <>在 <code>apps/worker/.dev.vars</code> 中填写</> : '在 Cloudflare Worker 的 Variables and Secrets 中设置'}
-          {' '}<code>GITHUB_CLIENT_ID</code>、<code>GITHUB_CLIENT_SECRET</code> 和独立生成的 <code>SESSION_SECRET</code>。
+          {' '}<code>GITHUB_CLIENT_ID</code>、<code>GITHUB_CLIENT_SECRET</code> 和 <code>SESSION_SECRET</code>。
           {local ? '重启本地服务后刷新页面。' : '部署设置后刷新页面。'}</p>
+        <p>请用至少 32 个随机字符设置并备份 <code>SESSION_SECRET</code>。本地和线上共用加密配置时需填相同的值。</p>
         <a href={docs} target="_blank" rel="noopener noreferrer">查看完整配置说明 ↗</a>
       </div>
     </Modal>

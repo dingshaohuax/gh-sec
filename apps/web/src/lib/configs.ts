@@ -1,12 +1,12 @@
 import { checkVariable, prefix, validateName } from '../../../../shared/github'
 import { type GitHubApi, type Repository, type RepoVariable } from './github'
-import { sealValue, type VaultKey } from './vault'
+import { sealValue, verifyValue } from './vault'
 
 export type ConfigType = 'Secret' | 'Variable'
 export type Config = { name: string; kind: ConfigType; value: string }
 export type Store = Pick<GitHubApi,
   'listRepositories' | 'listVariables' | 'createVariable' | 'updateVariable' |
-  'deleteVariable' | 'upsertVariable' | 'putSecret'>
+  'deleteVariable' | 'upsertVariable' | 'putSecret' | 'vaultKey'>
 
 export { checkVariable, validateName }
 export const sourceName = (item: Pick<Config, 'name' | 'kind'>) => prefix[item.kind] + item.name
@@ -45,16 +45,23 @@ export async function ensureCurrent(api: Store, source: string, expected: Config
 }
 
 export async function saveConfig(
-  api: Store, source: string, configs: Config[], draft: Config, editing: boolean, key: VaultKey | null,
+  api: Store, source: string, configs: Config[], draft: Config, editing: boolean,
 ) {
   const { name, kind, value } = draft
   validateName(name)
   const existing = configs.find(item => item.name === name)
   if (editing ? existing?.kind !== kind : !!existing) throw new Error('配置名称重复或类型已改变。')
   if (!value.trim()) throw new Error('请填写配置值。')
-  if (kind === 'Secret' && !key) throw new Error('请先解锁密钥。')
-  if (kind === 'Variable') checkVariable(value)
-  const saved = { name, kind, value: kind === 'Secret' ? await sealValue(key!, name, value) : value }
+  const saved = { name, kind, value }
+  if (kind === 'Secret') {
+    const key = await api.vaultKey(source)
+    // A different deployment may use a different root for the same repository.
+    const reference = existing ?? configs.find(item => item.kind === 'Secret')
+    if (reference) await verifyValue(key, reference.name, reference.value)
+    saved.value = await sealValue(key, name, value)
+  } else {
+    checkVariable(value)
+  }
   await ensureCurrent(api, source, configs)
   if (editing) await api.updateVariable(source, sourceName(saved), saved.value)
   else await api.createVariable(source, sourceName(saved), saved.value)

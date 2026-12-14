@@ -1,9 +1,10 @@
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import {
-  checkVariable, prefix, validateName, validRepo, type Repository, type RepoVariable,
+  checkVariable, prefix, secretPrefix, splitSecret, validateName, validRepo, type Repository, type RepoVariable,
 } from '../../../shared/github'
 import type { WorkerEnvironment } from './env'
+import { deriveVaultKey } from './keys'
 
 type Ctx = Context<WorkerEnvironment>
 const limit = 48 * 1024
@@ -50,10 +51,8 @@ function base64Length(input: unknown) {
 function validValue(value: unknown, secret: boolean): value is string {
   if (typeof value !== 'string' || value.length > limit) return false
   if (secret) {
-    // Validate the v1 envelope without learning the password or the plaintext.
-    const [tag, version, salt, iv, ciphertext, extra] = value.split(':', 6)
-    return tag === 'ghsec' && version === 'v1' && extra === undefined
-      && base64Length(salt) === 16 && base64Length(iv) === 12 && base64Length(ciphertext) > 16
+    const sealed = splitSecret(value)
+    return !!sealed && base64Length(sealed.iv) === 12 && base64Length(sealed.payload) > 16
   }
   try {
     checkVariable(value)
@@ -131,6 +130,29 @@ router.get('/repositories', async c => {
   return c.json({ items, hasNext: link ? link.includes('rel="next"') : rows.length === 100 })
 })
 
+router.post('/source/:owner/:repo/vault-key', async c => {
+  c.header('Cache-Control', 'no-store')
+  const path = repoPath(c, 'source')
+  if (!path || (c.req.raw.body && (await c.req.arrayBuffer()).byteLength)) return c.body(null, 400)
+  const secret = c.env?.SESSION_SECRET
+  if (!secret || secret.trim().length < 32) return c.body(null, 503)
+
+  // Recheck both the current OAuth identity and the source grant on every key request.
+  const account = await github(c, '/user')
+  if (!account.ok) return account
+  const profile = await account.json<{ login: string; id: number }>().catch(() => null)
+  const { user, source } = c.get('session')
+  if (typeof profile?.login !== 'string' || profile.login.toLowerCase() !== user.login.toLowerCase()
+    || !Number.isSafeInteger(profile.id) || profile.id <= 0) return c.body(null, 401)
+  if (account.headers.get('x-ratelimit-remaining') === '0') return c.body(null, 429)
+
+  const access = await github(c, `${path}/variables?per_page=1`)
+  if (!access.ok) return access
+  const page = await access.json<{ variables: unknown }>().catch(() => null)
+  if (!Array.isArray(page?.variables)) return c.body(null, 502)
+  return c.json({ key: await deriveVaultKey(secret, profile.id, source) })
+})
+
 router.get('/source/:owner/:repo/variables', async c => {
   const path = repoPath(c, 'source')
   const page = pageNumber(c)
@@ -145,6 +167,9 @@ router.get('/source/:owner/:repo/variables', async c => {
   for (const { name, value, updated_at } of variables) {
     const kind = managed(name)
     if (!kind) continue
+    // Unsupported encrypted formats must not block access to other entries.
+    if (kind === prefix.Secret && typeof value === 'string' && value.startsWith('ghsec:')
+      && !value.startsWith(secretPrefix)) continue
     if (!validValue(value, kind === prefix.Secret)) return c.body(null, 422)
     items.push({ name, value, updated_at })
   }

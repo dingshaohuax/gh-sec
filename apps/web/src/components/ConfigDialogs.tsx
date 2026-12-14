@@ -1,37 +1,9 @@
 import { useState } from 'react'
 import { Alert, Input, Modal, Segmented } from 'antd'
-import { Braces, KeyRound, LockKeyhole, ShieldCheck } from 'lucide-react'
+import { Braces, KeyRound, ShieldCheck } from 'lucide-react'
 import { type Config, type ConfigType } from '../lib/configs'
-import { createVaultKey, unlockVault, type VaultKey } from '../lib/vault'
 
 export const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
-
-type KeyProps = { secrets: Config[]; close: () => void }
-
-function usePassword({ secrets }: KeyProps) {
-  const [password, setPassword] = useState('')
-  const [confirm, setConfirm] = useState('')
-  const first = secrets.length === 0
-  async function derive() {
-    if (!password) throw new Error('请输入主密码。')
-    if (!first) return unlockVault(password, secrets)
-    if (password !== confirm) throw new Error('两次输入的主密码不一致。')
-    return createVaultKey(password)
-  }
-  const fields = <>
-    {first && <Alert type="warning" showIcon title="首次保存 Secret，请设置并备份主密码。忘记后无法恢复。"/>}
-    <label>{first ? '设置主密码' : '主密码'}
-      <Input.Password size="large" value={password} onChange={e => setPassword(e.target.value)}
-        placeholder={first ? '至少 8 个字符，建议使用随机长密码' : '输入主密码'}
-        autoComplete="off"/>
-    </label>
-    {first && <label>确认主密码
-      <Input.Password size="large" value={confirm} onChange={e => setConfirm(e.target.value)}
-        placeholder="再次输入主密码" autoComplete="off"/>
-    </label>}
-  </>
-  return { derive, fields }
-}
 
 function useSubmit(close: () => void) {
   const [busy, setBusy] = useState(false)
@@ -50,35 +22,20 @@ function useSubmit(close: () => void) {
   }
 }
 
-export function UnlockDialog(props: KeyProps & { unlock: (key: VaultKey) => void }) {
-  const { fields, derive } = usePassword(props)
-  const { modal, submit, error } = useSubmit(props.close)
-  const unlock = submit(async () => props.unlock(await derive()))
-  return <Modal {...modal} title={<h2><LockKeyhole size={19}/>解锁密钥</h2>} width={438}
-    okText="解锁" onOk={unlock}>
-    <form className="fields" onSubmit={e => { e.preventDefault(); void unlock() }}>
-      <p>主密码仅用于在本机解密 {props.secrets.length} 项 Secret。连续 10 分钟未操作会自动锁定。</p>
-      {fields}
-      {error}
-    </form>
-  </Modal>
-}
-
-export function EditorDialog(props: KeyProps & {
-  item?: Config; vault: VaultKey | null
-  save: (draft: Config, key: VaultKey | null) => Promise<void>
+export function EditorDialog(props: {
+  item?: Config
+  close: () => void
+  save: (draft: Config) => Promise<void>
 }) {
-  const { item, vault } = props
+  const { item } = props
   const [name, setName] = useState(item?.name ?? '')
   const [kind, setKind] = useState<ConfigType>(item?.kind ?? 'Variable')
   const [value, setValue] = useState(item?.kind === 'Variable' ? item.value : '')
-  const { fields, derive } = usePassword(props)
   const { modal, submit, error } = useSubmit(props.close)
   const secret = kind === 'Secret'
-  const needsKey = secret && !vault
   const save = submit(async () => {
     if (!name.trim() || !value.trim()) throw new Error('请填写配置名称和值。')
-    await props.save({ name: name.trim().toUpperCase(), kind, value }, needsKey ? await derive() : vault)
+    await props.save({ name: name.trim().toUpperCase(), kind, value })
   })
 
   return <Modal {...modal} title={item ? '编辑配置' : '新建配置'} onOk={save}
@@ -100,9 +57,8 @@ export function EditorDialog(props: KeyProps & {
           autoComplete="off" spellCheck={false} />
       </label>
       <p className="safety"><ShieldCheck size={16}/>{secret
-        ? '先在浏览器内加密，再保存到配置仓库。原文不会回显。'
+        ? '浏览器会自动加密 Secret，保存后不再显示原文。'
         : 'Variable 会以明文保存。私钥、令牌和密码请使用 Secret。'}</p>
-      {needsKey && fields}
       {error}
     </div>
   </Modal>

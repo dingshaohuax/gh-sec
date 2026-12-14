@@ -36,6 +36,22 @@ describe('GitHub Actions API', () => {
     expect(request).toHaveBeenCalledTimes(1)
   })
 
+  it('requests a fresh, non-exportable vault key for each operation', async () => {
+    const api = new GitHubApi('signed-in')
+    request.mockImplementation(async () => Response.json({ key: btoa('a'.repeat(32)) }))
+    const first = await api.vaultKey(source)
+    expect(first).toMatchObject({ extractable: false, algorithm: { name: 'AES-GCM', length: 256 } })
+    expect(await api.vaultKey(source)).not.toBe(first)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request).toHaveBeenCalledWith(`${base}/source/${source}/vault-key`, expect.objectContaining({
+      method: 'POST', body: undefined, cache: 'no-store', mode: 'same-origin',
+      headers: { 'X-GhSec-Session': 'signed-in' },
+    }))
+    await expect(api.vaultKey('../..')).rejects.toMatchObject({ status: 400 })
+    request.mockResolvedValueOnce(Response.json({ key: 'invalid' }))
+    await expect(api.vaultKey(source)).rejects.toThrow('加密密钥')
+  })
+
   it('paginates through empty filtered pages and ignores external link headers', async () => {
     const api = new GitHubApi('signed-in')
     const next = { headers: { Link: '<https://invalid.example/page2>; rel="next"' } }

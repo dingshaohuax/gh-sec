@@ -1,12 +1,15 @@
 import { Hono } from 'hono'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { WorkerEnvironment } from '../src/env'
+import type { Bindings, WorkerEnvironment } from '../src/env'
+import service from '../src/index'
+import { deriveVaultKey } from '../src/keys'
 import { router } from '../src/router'
 
 const app = new Hono<WorkerEnvironment>()
 app.use('*', async (c, next) => {
   c.set('session', {
-    token: 'test-session-token', user: { login: 'alice', avatar_url: '' }, source: 'alice/gh-sec',
+    token: 'test-session-token', user: { login: 'alice', avatar_url: '' },
+    source: c.env?.STORAGE_REPO ?? 'alice/gh-sec',
   })
   await next()
 })
@@ -18,19 +21,117 @@ const store = '/source/alice/gh-sec/variables'
 const target = '/targets/team/app'
 const variables = `${base}/repos/team/app/actions/variables`
 const configs = `${base}/repos/alice/gh-sec/actions/variables`
-const envelope = `ghsec:v1:${btoa('a'.repeat(16))}:${btoa('b'.repeat(12))}:${btoa('c'.repeat(17))}`
+const iv = btoa('b'.repeat(12))
+const payload = btoa('c'.repeat(17))
+const envelope = `ghsec:v2:${iv}:${payload}`
 const sealed = { key_id: '12345', encrypted_value: btoa('z'.repeat(49)) }
+const vaultPath = '/source/alice/gh-sec/vault-key'
+const settings = { SESSION_SECRET: 'test-only-session-material-over-32-characters' }
 
-function send(path: string, method = 'GET', data?: unknown) {
+function send(path: string, method = 'GET', data?: unknown, env: Bindings = settings) {
   return app.request('/api/github' + path, {
     method,
     headers: { 'Content-Type': 'application/json', Authorization: 'untrusted', Cookie: 'untrusted' },
     body: JSON.stringify(data),
-  })
+  }, env)
 }
 
 beforeEach(() => { vi.stubGlobal('fetch', upstream.mockReset()) })
 afterEach(() => { vi.unstubAllGlobals() })
+
+describe('source vault key', () => {
+  const profile = { login: 'Alice', id: 123 }
+
+  it('enforces same-origin and session middleware before vault access', async () => {
+    const origin = 'https://test.example'
+    const env = { ...settings, GITHUB_CLIENT_ID: 'test-id', GITHUB_CLIENT_SECRET: 'test-only' }
+    const url = origin + '/api/github' + vaultPath
+    for (const value of ['', 'https://other.example']) {
+      const response = await service.request(url, { method: 'POST', headers: { Origin: value } }, env)
+      expect(response.status).toBe(403)
+    }
+    for (const cookie of ['', '__Host-gh-sec-session=bad']) {
+      const headers = { Origin: origin, Cookie: cookie, 'X-GhSec-Session': 'untrusted' }
+      const response = await service.request(url, { method: 'POST', headers }, env)
+      expect(response.status).toBe(401)
+      expect(response.headers.get('cache-control')).toBe('no-store')
+    }
+    expect(upstream).not.toHaveBeenCalled()
+  })
+
+  it('rechecks identity and access every time and returns only the derived key', async () => {
+    const expected = await deriveVaultKey(settings.SESSION_SECRET, profile.id, 'alice/gh-sec')
+    expect(atob(expected)).toHaveLength(32)
+    expect(btoa(atob(expected))).toBe(expected)
+    for (const path of [vaultPath, vaultPath + '?id=999&source=someone/else']) {
+      upstream.mockResolvedValueOnce(Response.json(profile))
+        .mockResolvedValueOnce(Response.json({ variables: [{ name: 'OTHER', value: 'sensitive' }] }))
+      const response = await send(path, 'POST')
+      expect(response.status).toBe(200)
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      expect(await response.json()).toEqual({ key: expected })
+    }
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([
+      base + '/user', configs + '?per_page=1', base + '/user', configs + '?per_page=1',
+    ])
+    for (const [, init] of upstream.mock.calls) {
+      expect(init).toMatchObject({
+        method: 'GET', cache: 'no-store', redirect: 'manual',
+        headers: { Authorization: 'Bearer test-session-token' },
+      })
+    }
+    expect(JSON.stringify(upstream.mock.calls)).not.toContain(settings.SESSION_SECRET)
+  })
+
+  it('uses the numeric account ID and the configured repository even for shared storage', async () => {
+    const env = { ...settings, STORAGE_REPO: 'Team/Store' }
+    upstream.mockResolvedValueOnce(Response.json(profile)).mockResolvedValueOnce(Response.json({ variables: [] }))
+    const response = await send('/source/team/store/vault-key', 'POST', undefined, env)
+    const expected = await deriveVaultKey(settings.SESSION_SECRET, profile.id, 'team/store')
+    expect(await response.json()).toEqual({ key: expected })
+  })
+
+  it('rejects missing or weak session keys before contacting GitHub', async () => {
+    for (const SESSION_SECRET of [undefined, 'x'.repeat(31), ' '.repeat(40)]) {
+      const response = await send(vaultPath, 'POST', undefined, { SESSION_SECRET })
+      expect(response.status).toBe(503)
+      expect(await response.text()).toBe('')
+    }
+    expect(upstream).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { ...profile, login: 'other' }, { login: 'alice' }, { id: 123 },
+    ...[0, -1, 1.5, '123', Number.MAX_SAFE_INTEGER + 1].map(id => ({ login: 'alice', id })),
+  ])('fails closed for an invalid profile %j', async invalid => {
+    upstream.mockResolvedValueOnce(Response.json(invalid))
+    const response = await send(vaultPath, 'POST')
+    expect(response.status).toBe(401)
+    expect(await response.text()).toBe('')
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops before reading variables on revoked credentials or exhausted quota', async () => {
+    upstream.mockResolvedValueOnce(new Response('private detail', { status: 401 }))
+      .mockResolvedValueOnce(Response.json(profile, { headers: { 'X-RateLimit-Remaining': '0' } }))
+    for (const status of [401, 429]) {
+      const response = await send(vaultPath, 'POST')
+      expect(response.status).toBe(status)
+      expect(await response.text()).toBe('')
+    }
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([base + '/user', base + '/user'])
+  })
+
+  it.each([[403, 403], [404, 404], [429, 429], [200, 502]])(
+    'does not return a key on missing or malformed permission results (%i)', async (status, expected) => {
+      upstream.mockResolvedValueOnce(Response.json(profile))
+        .mockResolvedValueOnce(Response.json({ message: 'private detail' }, { status }))
+      const response = await send(vaultPath, 'POST')
+      expect(response.status).toBe(expected)
+      expect(await response.text()).toBe('')
+    },
+  )
+})
 
 describe('restricted GitHub routes', () => {
   it('uses only session credentials and projects the allowed repository fields', async () => {
@@ -68,9 +169,17 @@ describe('restricted GitHub routes', () => {
     ])
   })
 
-  it('does not return malformed source secrets', async () => {
+  it('ignores unsupported encrypted formats without hiding supported entries', async () => {
+    const secret = { name: 'GHSEC_SEC_CURRENT', value: envelope, updated_at: 'today' }
     upstream.mockResolvedValueOnce(Response.json({
-      total_count: 1, variables: [{ name: 'GHSEC_SEC_KEY', value: 'unencrypted' }],
+      total_count: 2, variables: [{ name: 'GHSEC_SEC_OTHER', value: 'ghsec:v9:unsupported' }, secret],
+    }))
+    expect(await (await send(store)).json()).toEqual({ items: [secret], hasNext: false })
+  })
+
+  it.each(['unencrypted', 'ghsec:v2:bad:payload'])('does not return malformed source secrets (%s)', async value => {
+    upstream.mockResolvedValueOnce(Response.json({
+      total_count: 1, variables: [{ name: 'GHSEC_SEC_KEY', value }],
     }))
     const response = await send(store)
     expect(response.status).toBe(422)
@@ -79,6 +188,7 @@ describe('restricted GitHub routes', () => {
 
   it.each([
     ['POST', 'GHSEC_SEC_KEY', envelope],
+    ['PATCH', 'GHSEC_SEC_KEY', envelope],
     ['PATCH', 'GHSEC_VAR_PORT', '22'],
     ['DELETE', 'GHSEC_SEC_KEY', undefined],
   ] as const)('limits source %s to managed names and strips the response', async (method, name, value) => {
@@ -126,6 +236,10 @@ describe('restricted GitHub routes', () => {
 
   it.each([
     ['GET', '/repositories?page=01'],
+    ['GET', vaultPath],
+    ['POST', vaultPath, {}],
+    ['POST', '/source/alice/other/vault-key'],
+    ['POST', target + '/vault-key'],
     ['GET', store + '?page=1%26token'],
     ['GET', '/source/alice/other/variables'],
     ['GET', '/targets/ALICE/GH-SEC/secrets/public-key'],
@@ -135,7 +249,12 @@ describe('restricted GitHub routes', () => {
     ['GET', '/user'],
     ['DELETE', store + '/OTHER'],
     ['DELETE', store + '/GHSEC_VAR_GITHUB_TOKEN'],
-    ['PATCH', store + '/GHSEC_SEC_NAME', { value: 'ghsec:v1:invalid' }],
+    ['PATCH', store + '/GHSEC_SEC_NAME', { value: envelope.replace('v2', 'v9') }],
+    ['POST', store + '/GHSEC_SEC_NAME', { value: 'ghsec:v2:bad:' + payload }],
+    ['POST', store + '/GHSEC_SEC_NAME', { value: envelope + ':' }],
+    ['POST', store + '/GHSEC_SEC_NAME', { value: envelope.replace('=', '') }],
+    ['POST', store + '/GHSEC_SEC_NAME', { value: `ghsec:v2:${iv}:${btoa('z'.repeat(16))}` }],
+    ['POST', store + '/GHSEC_SEC_NAME', { value: `ghsec:v2:${iv}:${'A'.repeat(48 * 1024)}` }],
     ['POST', store + '/GHSEC_SEC_NAME', { value: 'plaintext' }],
     ['POST', store + '/GHSEC_VAR_NAME', { value: envelope }],
     ['POST', store + '/GHSEC_VAR_NAME', { value: '-----BEGIN OPENSSH PRIVATE KEY-----' }],

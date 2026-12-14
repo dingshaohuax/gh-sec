@@ -10,6 +10,13 @@ export type Repository = {
 }
 export type RepoVariable = { name: string; value: string; updated_at: string }
 export const prefix = { Secret: 'GHSEC_SEC_', Variable: 'GHSEC_VAR_' } as const
+export const secretPrefix = 'ghsec:v2:'
+
+export function splitSecret(value: string) {
+  if (!value.startsWith(secretPrefix)) return
+  const [iv, payload, extra] = value.slice(secretPrefix.length).split(':', 3)
+  if (iv && payload && extra === undefined) return { iv, payload }
+}
 
 export type SessionInfo = {
   configured: boolean

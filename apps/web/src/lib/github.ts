@@ -1,4 +1,5 @@
 import { validateName, validRepo, type Repository, type RepoVariable } from '../../../../shared/github'
+import { importVaultKey } from './vault'
 export type { Repository, RepoVariable, GitHubUser } from '../../../../shared/github'
 
 const errors: Record<number, string> = {
@@ -153,6 +154,12 @@ export class GitHubApi {
 
   async listVariables(repo: string) {
     return this.#pages<RepoVariable>(`${repoPath('source', repo)}/variables`)
+  }
+
+  async vaultKey(repo: string) {
+    const response = await this.#request(`${repoPath('source', repo)}/vault-key`, 'POST')
+    const { key } = await readJson<{ key: string }>(response)
+    return importVaultKey(key)
   }
 
   async createVariable(repo: string, name: string, value: string) {

@@ -2,7 +2,7 @@
 
 集中管理 GitHub Actions 的 Secrets 和 Variables，一次选择多个仓库，核对后批量写入。使用 GitHub 账号登录，配置保存在自己的 GitHub 仓库里。无需数据库。
 
-- [apps/web](apps/web) 使用 Vite、React、React Router 和 Ant Design。主密码派生、密钥解锁和目标仓库公钥加密都在浏览器中完成。
+- [apps/web](apps/web) 使用 Vite、React、React Router 和 Ant Design。浏览器自动加密保存 Secret，注入时用目标仓库的公钥重新加密。
 - [apps/worker](apps/worker) 使用 [Hono](https://hono.dev/docs/getting-started/cloudflare-workers) 处理 GitHub OAuth、会话和受限的 GitHub API 请求。Cloudflare Workers [静态资源托管](https://developers.cloudflare.com/workers/static-assets/) 提供同域前端。
 - [shared](shared) 包含两端共用的数据类型、命名和配置校验规则。
 
@@ -34,31 +34,31 @@ pnpm run deploy
 | --- | --- | --- |
 | `GITHUB_CLIENT_ID` | 必填，文本或 Secret | GitHub OAuth App 的 Client ID |
 | `GITHUB_CLIENT_SECRET` | 必填，Secret | 同一 OAuth App 的 Client Secret |
-| `SESSION_SECRET` | 必填，Secret | 单独生成的高强度随机密钥，至少 32 个字符。可用 `openssl rand -hex 32` 生成。轮换后所有会话失效 |
+| `SESSION_SECRET` | 必填，Secret | 用于派生会话密钥和配置密钥的根密钥。至少 32 个随机字符，首次设置可用 `openssl rand -hex 32` 生成 |
 | `ALLOWED_GITHUB_USER` | 可选，文本 | 仅允许指定的 GitHub 用户名登录。留空时，任何能完成授权的用户均可使用自己的 GitHub 权限访问 |
 | `STORAGE_REPO` | 可选，文本 | 格式为 `owner/repo`，默认 `<当前用户>/gh-sec`。所有登录用户都会尝试访问指定的仓库，权限由 GitHub 决定 |
 | `APP_ORIGIN` | 可选，文本 | 限制 API 访问来源，例如 `https://gh-sec.example.workers.dev`，只填协议和域名。默认使用访问站点的来源 |
+
+**请在密码管理器中备份 `SESSION_SECRET`。** 已配置的站点沿用原值。更换它会使所有会话失效，也会改变配置密钥。丢失原值后，无法从配置仓库的密文恢复 Secret。请勿把 Worker 密钥写入任何 `VITE_` 变量或仓库源码。
 
 也可通过 [Wrangler](https://developers.cloudflare.com/workers/configuration/secrets/) 的交互提示设置必填项。请分别粘贴对应的值，避免将密钥写入命令历史。Worker 使用运行时配置，更新后无需重新构建前端。
 
 ```sh
 pnpm -F gh-sec-worker exec wrangler secret put GITHUB_CLIENT_ID
 pnpm -F gh-sec-worker exec wrangler secret put GITHUB_CLIENT_SECRET
-openssl rand -hex 32 | pnpm -F gh-sec-worker exec wrangler secret put SESSION_SECRET
+pnpm -F gh-sec-worker exec wrangler secret put SESSION_SECRET
 ```
 
 ### 可选的自动部署
 
 [GitHub Actions 工作流](.github/workflows/worker.yml) 会进行测试、构建和 Workers 部署预检。若要从 `main` 发布，在仓库 **Settings → Secrets and variables → Actions** 中配置 Repository variable `CLOUDFLARE_ACCOUNT_ID` 及 Repository secret `CLOUDFLARE_API_TOKEN`，令牌需要目标账户的 Workers Scripts 编辑权限。未设置账户 ID 时自动跳过发布。也可以手动运行工作流。
 
-迁移到 Worker 后，原有 `GHSEC_VAR_` 和 `GHSEC_SEC_` 配置与主密码可继续使用。若使用自定义配置仓库，请将仓库名填入 Worker 的 `STORAGE_REPO`。请勿把 Worker 密钥添加到任何 `VITE_` 变量或仓库源码中。
-
 ## 本地开发
 
 ```sh
 pnpm install --frozen-lockfile
 cp -n apps/worker/.dev.vars.example apps/worker/.dev.vars
-# 在 .dev.vars 中填写本地 OAuth App 和独立的会话密钥
+# 在 .dev.vars 中填写本地 OAuth App 凭据和 SESSION_SECRET
 pnpm dev
 ```
 
@@ -66,14 +66,16 @@ pnpm dev
 
 修改 `.dev.vars` 后重启开发服务。该文件已被 Git 忽略。**本地授权后会访问真实 GitHub 仓库**，建议先使用测试仓库。
 
+如果本地与线上要共用加密配置，两个环境必须使用同一个 GitHub 账号、相同的配置仓库全名和同一个 `SESSION_SECRET`。站点域名和 OAuth App 可以不同。只有在本地环境也可信时才共享根密钥，否则请使用独立的测试仓库和密钥。
+
 ## 使用与存储
 
 - 在「配置管理」新建 Variable 或 Secret。名称自动转成大写。编辑时可替换值，名称和类型保持固定。删除源配置不会删除已写入其他仓库的值。
-- 第一次保存 Secret 时设置主密码。请使用独立的随机长密码并妥善备份。之后可解锁同一仓库的全部密钥。原文不会在列表或编辑框中回显。丢失主密码时无法恢复原值。
+- 登录后即可保存和注入 Secret，无需再输入密码。保存后列表和编辑框都不显示原文。批量写入前会先校验选中的全部 Secret，密钥不匹配时整个批次都不会写入。
 - 在「批量注入」筛选并勾选配置和仓库。「全选」作用于当前筛选结果，改变筛选条件会保留之前的选择。配置仓库、归档仓库和已知只读仓库不可勾选。
 - 核对确认窗口中的所有目标。已有的同名同类型项会被覆盖，已写入的项无法自动回滚。写入按顺序执行，可在当前项结束后停止，在结果窗口重试未成功项。授权失效或触发限流时停止后续写入。
-- 10 分钟未操作会自动锁定、关闭未保存的配置编辑和解锁窗口，并停止含 Secret 的批次中后续的写入。已经发出的请求仍可能完成。
-- 「注入记录」只在本次页面会话内保留仓库名、配置名和执行结果，不记录值。刷新网页会清空记录并锁定密钥，有效的 GitHub 登录仍会保留。页面内的「刷新」会重新加载数据并锁定密钥。
+- 10 分钟未操作会关闭未保存的配置编辑窗口，并停止含 Secret 的批次中后续的写入。已经发出的请求仍可能完成。
+- 「注入记录」只在本次页面会话内保留仓库名、配置名和执行结果，不记录值。刷新网页会清空记录，有效的 GitHub 登录仍会保留。使用共享电脑后请退出登录。
 
 应用仅管理配置仓库中带专用前缀的 **Actions Variables**。前缀区分存储类型，避免误改仓库已有的变量。写入目标时会移除前缀。
 
@@ -90,8 +92,10 @@ pnpm dev
 - [GitHub OAuth](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) 使用随机 `state` 和 PKCE。Worker 用 Client Secret 换取访问令牌，并将会话用 AES-GCM 加密后保存在 HttpOnly Cookie 中。线上 Cookie 启用 Secure 和 SameSite=Lax。页面脚本拿不到 GitHub Token。
 - 登录最长保留 8 小时。页面请求会校验当前会话标识，避免切换账号后旧标签页继续写入。退出会清除浏览器 Cookie，已复制的 Cookie 在到期前仍可能有效。如要撤销 GitHub 授权，请到 [Authorized OAuth Apps](https://github.com/settings/applications) 操作。
 - GitHub OAuth 的 [`repo` 权限](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) 涵盖公有和私有仓库，范围较大。只在可信站点登录，限制前端仓库和发布流程的写权限。避免和不可信网页共用同一域名。分发前确认目标仓库及工作流可信，尽量为不同项目分配独立、权限有限的凭据。
-- 浏览器使用 PBKDF2-HMAC-SHA-256（600,000 次、随机 16 字节盐）派生不可导出的 AES-256-GCM 密钥。每次保存使用独立的 12 字节随机 IV，并认证版本和配置名。密文可被有权限的用户读取，弱主密码存在离线猜解风险。不要手工改名或混用不同密钥库的密文。每次解锁会校验所有 Secret。
-- 写入目标 Secret 时，浏览器将解密后的值用该仓库公钥封装为 libsodium sealed box，提交密文和 key ID。普通 Variable 以明文提交。GitHub 的[单个变量上限为 48 KB](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#limits-for-configuration-variables)，再扣除密文封装与 Base64 开销，当前格式单个 Secret 最多支持 36,809 个 UTF-8 字节。
+- Worker 通过 HKDF-SHA-256 从 `SESSION_SECRET` 分别派生 Cookie 密钥和配置密钥。配置密钥绑定 GitHub 用户数字 ID 和配置仓库全名。更换账号或重命名配置仓库会改变密钥，同一仓库的不同用户不能互相解密。
+- 保存或注入 Secret 时，Worker 重新检查 GitHub 身份和源仓库的 Variables 读取权限后，将配置密钥返回给当前页面。根密钥留在 Worker。浏览器将配置密钥导入为不可导出的 AES-256-GCM 密钥，仅在当前操作中使用。每次保存使用独立的 12 字节随机 IV，并认证版本和配置名。不要手动修改配置名。
+- Worker 能派生配置密钥，能控制 Worker 或使用你登录会话的人也能取得该密钥。请保护部署权限和已登录的浏览器。
+- 写入目标 Secret 时，浏览器将解密后的值用该仓库公钥封装为 libsodium sealed box，提交密文和 key ID。普通 Variable 以明文提交。GitHub 的[单个变量上限为 48 KB](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#limits-for-configuration-variables)，再扣除密文封装与 Base64 开销，当前格式单个 Secret 最多支持 36,827 个 UTF-8 字节。
 - 写入前会复查源配置。GitHub 的多次请求没有跨仓库事务，避免在多个页面同时修改配置，尤其是同时创建第一个 Secret。网络中断时请核对目标端状态。
 - 若遇到 403 或 404，检查仓库名、读写权限、组织对 OAuth App 的限制和 SSO 授权。认证过期时退出并重新登录。
 

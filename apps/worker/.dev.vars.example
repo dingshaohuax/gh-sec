@@ -2,7 +2,8 @@
 # Callback URL for pnpm dev is http://localhost:5173/api/auth/callback
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
-# Generate a separate random key for each deployment with openssl rand -hex 32
+# Generate once with openssl rand -hex 32 and back it up. Use the same value
+# across trusted deployments sharing encrypted Secrets for one account/repo.
 SESSION_SECRET=
 ALLOWED_GITHUB_USER=
 # Optional. Defaults to <login>/gh-sec

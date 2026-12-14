@@ -4,7 +4,7 @@ import {
   type Config, type Store, checkVariable, ensureCurrent, parseConfigs, saveConfig, writable,
 } from './configs'
 import { GitHubError, type RepoVariable } from './github'
-import { createVaultKey, openValue, sealValue, type VaultKey } from './vault'
+import { importVaultKey, openValue, sealValue, type VaultKey } from './vault'
 
 const source = 'alice/gh-sec'
 const repos = ['alice/client', 'team/server']
@@ -16,13 +16,14 @@ let key: VaultKey
 let secret: Config
 
 beforeAll(async () => {
-  key = await createVaultKey('demo-only-password')
+  key = await importVaultKey(btoa('a'.repeat(32)))
   secret = { ...draft, value: await sealValue(key, draft.name, draft.value) }
 })
 
 function mockStore(rows: RepoVariable[] = []) {
   return {
     listRepositories: vi.fn<Store['listRepositories']>().mockResolvedValue([]),
+    vaultKey: vi.fn<Store['vaultKey']>().mockResolvedValue(key),
     listVariables: vi.fn<Store['listVariables']>().mockResolvedValue(rows),
     createVariable: vi.fn<Store['createVariable']>().mockResolvedValue(undefined),
     updateVariable: vi.fn<Store['updateVariable']>().mockResolvedValue(undefined),
@@ -54,24 +55,36 @@ describe('shared configurations', () => {
 
   it('creates and updates only sealed values under GHSEC_SEC_', async () => {
     const api = mockStore()
-    await expect(saveConfig(api, source, [], draft, false, null)).rejects.toThrow('解锁')
+    api.vaultKey.mockRejectedValueOnce(new GitHubError(403))
+    await expect(saveConfig(api, source, [], draft, false)).rejects.toMatchObject({ status: 403 })
     expect(api.createVariable).not.toHaveBeenCalled()
-    const saved = await saveConfig(api, source, [], draft, false, key)
-    expect(saved.value).toMatch(/^ghsec:v1:/)
+    const saved = await saveConfig(api, source, [], draft, false)
+    expect(saved.value).toMatch(/^ghsec:v2:/)
     expect(api.createVariable.mock.calls).toEqual([[source, 'GHSEC_SEC_KEY', saved.value]])
     api.listVariables.mockResolvedValue([row('GHSEC_SEC_KEY', saved.value)])
-    const next = await saveConfig(api, source, [saved], { ...draft, value: 'updated' }, true, key)
+    const next = await saveConfig(api, source, [saved], { ...draft, value: 'updated' }, true)
     expect(api.updateVariable.mock.calls).toEqual([[source, 'GHSEC_SEC_KEY', next.value]])
     expect(await openValue(key, draft.name, next.value)).toBe('updated')
   })
 
+  it('refuses to overwrite a Secret or mix keys across deployments', async () => {
+    const api = mockStore([row('GHSEC_SEC_KEY', secret.value)])
+    api.vaultKey.mockResolvedValue(await importVaultKey(btoa('b'.repeat(32))))
+    await expect(saveConfig(api, source, [secret], draft, true)).rejects.toThrow('SESSION_SECRET')
+    const second = { ...draft, name: 'OTHER' }
+    await expect(saveConfig(api, source, [secret], second, false)).rejects.toThrow('SESSION_SECRET')
+    expect(api.createVariable).not.toHaveBeenCalled()
+    expect(api.updateVariable).not.toHaveBeenCalled()
+  })
+
   it('creates ordinary variables separately and prevents replacing a Secret with a Variable', async () => {
     const api = mockStore([row('GHSEC_SEC_KEY', secret.value)])
-    await saveConfig(api, source, [secret], host, false, null)
+    await saveConfig(api, source, [secret], host, false)
+    expect(api.vaultKey).not.toHaveBeenCalled()
     expect(api.createVariable.mock.calls).toEqual([[source, 'GHSEC_VAR_HOST', host.value]])
     const duplicate = { ...host, name: secret.name }
     for (const editing of [false, true]) {
-      await expect(saveConfig(api, source, [secret], duplicate, editing, null)).rejects.toThrow()
+      await expect(saveConfig(api, source, [secret], duplicate, editing)).rejects.toThrow()
     }
     expect(api.createVariable).toHaveBeenCalledTimes(1)
     expect(api.updateVariable).not.toHaveBeenCalled()
@@ -85,7 +98,7 @@ describe('shared configurations', () => {
       [row('GHSEC_SEC_HOST', host.value)], [row('GHSEC_VAR_HOST', 'changed')],
     ]) {
       api.listVariables.mockResolvedValue(rows)
-      await expect(saveConfig(api, source, [host], host, true, null)).rejects.toThrow('已变化')
+      await expect(saveConfig(api, source, [host], host, true)).rejects.toThrow('已变化')
     }
     expect(api.updateVariable).not.toHaveBeenCalled()
   })
@@ -95,9 +108,9 @@ describe('shared configurations', () => {
     const values = ['  ', '-----BEGIN OPENSSH PRIVATE KEY-----', secret.value, ' \n' + secret.value]
     for (const value of values) {
       const input = { ...host, value }
-      await expect(saveConfig(api, source, [], input, false, null)).rejects.toThrow()
+      await expect(saveConfig(api, source, [], input, false)).rejects.toThrow()
       const jobs = planWrites(repos, [input])
-      const results = await runBatch(api, jobs, [input], null, new AbortController().signal, vi.fn())
+      const results = await runBatch(api, jobs, [input], source, new AbortController().signal, vi.fn())
       expect(results.map(result => result.status)).toEqual(['failed', 'failed'])
     }
     expect(api.createVariable).not.toHaveBeenCalled()
@@ -113,7 +126,8 @@ describe('batch writes', () => {
     const configs = [secret, host]
     const jobs = planWrites(repos, configs)
     const progress = vi.fn()
-    const results = await runBatch(api, jobs, configs, key, new AbortController().signal, progress)
+    const results = await runBatch(api, jobs, configs, source, new AbortController().signal, progress)
+    expect(api.vaultKey.mock.calls).toEqual([[source]])
     expect(api.putSecret.mock.calls).toEqual(repos.map(repo => [repo, draft.name, draft.value]))
     expect(api.upsertVariable.mock.calls).toEqual(repos.map(repo => [repo, host.name, host.value]))
     expect(progress.mock.calls).toEqual([[1], [2], [3], [4]])
@@ -122,17 +136,31 @@ describe('batch writes', () => {
     for (const value of ['demo-only-sensitive', secret.value, host.value]) expect(log).not.toContain(value)
   })
 
-  it('fails closed for changed, missing, locked or corrupt secrets', async () => {
+  it('checks every selected Secret before any writes, even when a Variable comes first', async () => {
     const api = mockStore()
-    const jobs = planWrites(repos, [secret])
-    const cases: [Config[], VaultKey | null][] = [
-      [[], key], [[{ ...secret, kind: 'Variable' }], key], [[draft], key], [[secret], null],
-    ]
-    for (const [configs, vault] of cases) {
-      const results = await runBatch(api, jobs, configs, vault, new AbortController().signal, vi.fn())
-      expect(results.map(result => result.status)).toEqual(['failed', 'failed'])
+    const another = { ...draft, name: 'OTHER' }
+    const jobs = planWrites(repos, [host, secret, another])
+    const otherKey = await importVaultKey(btoa('b'.repeat(32)))
+    const wrongKey = { ...another, value: await sealValue(otherKey, another.name, another.value) }
+    const wrongKind: Config = { ...another, kind: 'Variable' }
+    for (const extra of [[], [wrongKind], [another], [wrongKey]]) {
+      const configs = [host, secret, ...extra]
+      await expect(runBatch(api, jobs, configs, source, new AbortController().signal, vi.fn()))
+        .rejects.toThrow(/配置已更改|SESSION_SECRET/)
     }
     expect(api.upsertVariable).not.toHaveBeenCalled()
+    expect(api.putSecret).not.toHaveBeenCalled()
+  })
+
+  it('does not request keys for unselected Secrets or cancelled batches', async () => {
+    const api = mockStore()
+    const configs = [host, secret]
+    const abort = new AbortController()
+    await runBatch(api, planWrites(repos, [host]), configs, source, abort.signal, vi.fn())
+    abort.abort()
+    await runBatch(api, planWrites(repos, configs), configs, source, abort.signal, vi.fn())
+    expect(api.vaultKey).not.toHaveBeenCalled()
+    expect(api.upsertVariable).toHaveBeenCalledTimes(2)
     expect(api.putSecret).not.toHaveBeenCalled()
   })
 
@@ -141,7 +169,7 @@ describe('batch writes', () => {
     api.putSecret.mockRejectedValueOnce(new Error(draft.value))
     api.upsertVariable.mockRejectedValueOnce(new GitHubError(403))
     const configs = [secret, host]
-    const results = await runBatch(api, planWrites(repos, configs), configs, key, new AbortController().signal, vi.fn())
+    const results = await runBatch(api, planWrites(repos, configs), configs, source, new AbortController().signal, vi.fn())
     expect(results.map(result => result.status)).toEqual(['failed', 'failed', 'success', 'success'])
     expect(JSON.stringify(results)).not.toContain('demo-only-sensitive')
   })
@@ -150,7 +178,7 @@ describe('batch writes', () => {
     const api = mockStore()
     api.upsertVariable.mockRejectedValueOnce(new GitHubError(status))
     const configs = [host, secret]
-    const results = await runBatch(api, planWrites(repos, configs), configs, key, new AbortController().signal, vi.fn())
+    const results = await runBatch(api, planWrites(repos, configs), configs, source, new AbortController().signal, vi.fn())
     expect(results.map(result => result.status)).toEqual(['failed', 'skipped', 'skipped', 'skipped'])
     expect(api.upsertVariable).toHaveBeenCalledTimes(1)
     expect(api.putSecret).not.toHaveBeenCalled()
@@ -159,15 +187,15 @@ describe('batch writes', () => {
   it('keeps completed jobs and stops before starting the next repository', async () => {
     const api = mockStore()
     const abort = new AbortController()
-    const results = await runBatch(api, planWrites(repos, [host]), [host], null, abort.signal, () => abort.abort())
+    const results = await runBatch(api, planWrites(repos, [host]), [host], source, abort.signal, () => abort.abort())
     expect(results.map(result => result.status)).toEqual(['success', 'skipped'])
     expect(api.upsertVariable).toHaveBeenCalledTimes(1)
   })
 
-  it('skips a cancelled secret while decryption is in progress', async () => {
+  it('skips a cancelled secret while the key request is in progress', async () => {
     const api = mockStore()
     const abort = new AbortController()
-    const pending = runBatch(api, planWrites(repos, [secret]), [secret], key, abort.signal, vi.fn())
+    const pending = runBatch(api, planWrites(repos, [secret]), [secret], source, abort.signal, vi.fn())
     abort.abort()
     expect((await pending).map(result => result.status)).toEqual(['skipped', 'skipped'])
     expect(api.putSecret).not.toHaveBeenCalled()
