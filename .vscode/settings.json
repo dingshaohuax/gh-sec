@@ -1,0 +1,7 @@
+{
+  "npm.exclude": [
+    "**/apps/*",
+    "**/packages/*",
+    "**/.github/*"
+  ]
+}
