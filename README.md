@@ -23,8 +23,8 @@ pnpm run deploy
 | 环境 | Homepage URL | Authorization callback URL |
 | --- | --- | --- |
 | Workers 示例 | `https://gh-sec.example.workers.dev/` | `https://gh-sec.example.workers.dev/api/auth/callback` |
-| 本地开发 | `http://127.0.0.1:5173/` | `http://127.0.0.1:5173/api/auth/callback` |
-| 本地构建预览 | `http://127.0.0.1:8787/` | `http://127.0.0.1:8787/api/auth/callback` |
+| 本地开发 | `http://localhost:5173/` | `http://localhost:5173/api/auth/callback` |
+| 本地构建预览 | `http://localhost:8787/` | `http://localhost:8787/api/auth/callback` |
 
 生产环境请使用实际的 HTTPS 地址。自定义域名也需要更新 GitHub OAuth App 的首页和回调地址。建议本地和线上分别创建 OAuth App。
 
@@ -62,7 +62,9 @@ cp -n apps/worker/.dev.vars.example apps/worker/.dev.vars
 pnpm dev
 ```
 
-打开 [http://127.0.0.1:5173/](http://127.0.0.1:5173/)。Vite 将 `/api/` 请求代理至本地 Hono Worker。修改 `.dev.vars` 后重启开发服务。该文件已被 Git 忽略。**本地授权后会访问真实 GitHub 仓库**，建议先使用测试仓库。
+打开 [http://localhost:5173/](http://localhost:5173/)。Vite 将 `/api/` 请求代理至本地 Hono Worker。GitHub OAuth App 中的本地 Redirect URI 填 `http://localhost:5173/api/auth/callback`，无需开启通配匹配。登录和回调请始终使用同一主机名，避免在 `localhost` 和 `127.0.0.1` 之间切换导致授权 Cookie 失效。
+
+修改 `.dev.vars` 后重启开发服务。该文件已被 Git 忽略。**本地授权后会访问真实 GitHub 仓库**，建议先使用测试仓库。
 
 ## 使用与存储
 

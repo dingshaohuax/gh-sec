@@ -1,5 +1,5 @@
 # For local development only. Never add credentials to Vite or Git.
-# Callback URL for pnpm dev is http://127.0.0.1:5173/api/auth/callback
+# Callback URL for pnpm dev is http://localhost:5173/api/auth/callback
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
 # Generate a separate random key for each deployment with openssl rand -hex 32
