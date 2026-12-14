@@ -1,0 +1,4 @@
+# This release was less than 24 hours old when the lockfile was generated.
+# Its registry signature and SHA-512 integrity were verified against pnpm-lock.yaml.
+minimumReleaseAgeExclude:
+  - antd@6.7.4
