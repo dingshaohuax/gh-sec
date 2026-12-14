@@ -1,15 +1,14 @@
 import { useState } from 'react'
-import { Alert, Button, Input, Modal, Segmented } from 'antd'
+import { Alert, Input, Modal, Segmented } from 'antd'
 import { Braces, KeyRound, LockKeyhole, ShieldCheck } from 'lucide-react'
 import { type Config, type ConfigType } from '../lib/configs'
 import { createVaultKey, unlockVault, type VaultKey } from '../lib/vault'
-import { demoPassword } from '../lib/demo'
 
 export const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
 
-type KeyProps = { secrets: Config[]; demo: boolean; close: () => void }
+type KeyProps = { secrets: Config[]; close: () => void }
 
-function usePassword({ secrets, demo }: KeyProps) {
+function usePassword({ secrets }: KeyProps) {
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const first = secrets.length === 0
@@ -21,10 +20,6 @@ function usePassword({ secrets, demo }: KeyProps) {
   }
   const fields = <>
     {first && <Alert type="warning" showIcon title="首次保存 Secret，请设置并备份主密码。忘记后无法恢复。"/>}
-    {demo && !first && <div className="demo-tip">
-      <span>演示主密码 <code>{demoPassword}</code></span>
-      <Button type="link" size="small" onClick={() => setPassword(demoPassword)}>填入</Button>
-    </div>}
     <label>{first ? '设置主密码' : '主密码'}
       <Input.Password size="large" value={password} onChange={e => setPassword(e.target.value)}
         placeholder={first ? '至少 8 个字符，建议使用随机长密码' : '输入主密码'}
@@ -73,7 +68,7 @@ export function EditorDialog(props: KeyProps & {
   item?: Config; vault: VaultKey | null
   save: (draft: Config, key: VaultKey | null) => Promise<void>
 }) {
-  const { item, demo, vault } = props
+  const { item, vault } = props
   const [name, setName] = useState(item?.name ?? '')
   const [kind, setKind] = useState<ConfigType>(item?.kind ?? 'Variable')
   const [value, setValue] = useState(item?.kind === 'Variable' ? item.value : '')
@@ -89,7 +84,6 @@ export function EditorDialog(props: KeyProps & {
   return <Modal {...modal} title={item ? '编辑配置' : '新建配置'} onOk={save}
     okText={secret ? '加密并保存' : '保存配置'} width={490}>
     <div className="fields">
-      {demo && <p className="demo-tip">演示数据只在本页有效，请勿输入真实凭据。</p>}
       <Segmented size="large" block disabled={!!item} value={kind}
         onChange={next => { setKind(next as ConfigType); setValue('') }}
         options={[

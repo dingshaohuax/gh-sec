@@ -34,12 +34,12 @@ export function History({ runs, view }: { runs: Run[]; view: (run: Run) => void 
   </section>
 }
 
-export function ReportDialog({ run, close, retry, demo }: {
-  run: Run; close: () => void; retry?: (jobs: Write[]) => void; demo: boolean
+export function ReportDialog({ run, close, retry }: {
+  run: Run; close: () => void; retry?: (jobs: Write[]) => void
 }) {
   const unfinished = run.results.filter(r => r.status !== 'success')
   return <Modal open centered title={<h2>{unfinished.length ? <CircleAlert size={20}/> : <CheckCircle2 size={20}/>}
-    {demo ? '模拟注入结果' : '注入结果'}</h2>} width={610} onCancel={close}
+    注入结果</h2>} width={610} onCancel={close}
     footer={<>
       {!!unfinished.length && retry && <Button onClick={() => retry(unfinished)}>重试未成功项</Button>}
       <Button type="primary" onClick={close}>完成</Button>
@@ -53,13 +53,12 @@ export function ReportDialog({ run, close, retry, demo }: {
           {r.message && <small>{r.message}</small>}
         </div>)}
       </div>
-      {demo && <p>本次仅为演示，没有向 GitHub 写入数据。</p>}
     </div>
   </Modal>
 }
 
-export function ConfirmDialog({ jobs, repos, demo, close, execute }: {
-  jobs: Write[]; repos: Repository[]; demo: boolean; close: () => void
+export function ConfirmDialog({ jobs, repos, close, execute }: {
+  jobs: Write[]; repos: Repository[]; close: () => void
   execute: (batch: AbortController, progress: (count: number) => void) => Promise<void>
 }) {
   const [done, setDone] = useState(0)
@@ -77,14 +76,14 @@ export function ConfirmDialog({ jobs, repos, demo, close, execute }: {
     catch (err) { setError(errorText(err)); setBusy(false) }
   }
 
-  return <Modal open centered width={565} title={<h2><Send size={18}/>{demo ? '模拟批量注入' : '确认批量注入'}</h2>}
+  return <Modal open centered width={565} title={<h2><Send size={18}/>确认批量注入</h2>}
     closable={!busy} onCancel={() => !busy && close()} footer={busy
       ? <Button danger disabled={stopping} onClick={() => {
           controller.current?.abort()
           setStopping(true)
         }}>{stopping ? '正在停止' : '当前项完成后停止'}</Button>
       : <><Button onClick={close}>取消</Button>
-        <Button type="primary" disabled={!!error} onClick={submit}>{demo ? '开始模拟' : '确认注入'}</Button></>}>
+        <Button type="primary" disabled={!!error} onClick={submit}>确认注入</Button></>}>
     <div className="fields">
       <p>将向 <b>{targets.size}</b> 个仓库写入 <b>{jobs.length}</b> 项配置。</p>
       <div className="result-list">
@@ -93,8 +92,7 @@ export function ConfirmDialog({ jobs, repos, demo, close, execute }: {
           <small>{jobs.filter(j => j.repo === repo).map(j => j.name + ' (' + j.kind + ')').join('、')}</small>
         </div>)}
       </div>
-      <Alert showIcon type={demo ? 'info' : 'warning'} title={demo ? '仅模拟写入，不会更改 GitHub 仓库。'
-        : (hasPublic ? '目标包含公开仓库。' : '') + '同名同类型的值会被覆盖，已写入的项无法自动回滚。请确认目标仓库及其工作流可信。'}/>
+      <Alert showIcon type="warning" title={(hasPublic ? '目标包含公开仓库。' : '') + '同名同类型的值会被覆盖，已写入的项无法自动回滚。请确认目标仓库及其工作流可信。'}/>
       {busy && <Progress percent={Math.round(done / jobs.length * 100)} format={() => done + '/' + jobs.length}/>}
       {error && <Alert showIcon type="error" title={error}/>}
     </div>

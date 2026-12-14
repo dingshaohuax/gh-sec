@@ -1,3 +1,4 @@
+import { checkVariable, prefix, validateName } from '../../../../shared/github'
 import { type GitHubApi, type Repository, type RepoVariable } from './github'
 import { sealValue, type VaultKey } from './vault'
 
@@ -7,14 +8,8 @@ export type Store = Pick<GitHubApi,
   'listRepositories' | 'listVariables' | 'createVariable' | 'updateVariable' |
   'deleteVariable' | 'upsertVariable' | 'putSecret'>
 
-const prefix = { Secret: 'GHSEC_SEC_', Variable: 'GHSEC_VAR_' }
+export { checkVariable, validateName }
 export const sourceName = (item: Pick<Config, 'name' | 'kind'>) => prefix[item.kind] + item.name
-
-export function validateName(name: string) {
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || name.startsWith('GITHUB_')) {
-    throw new Error('名称只能包含英文字母、数字和下划线，不能以数字或 GITHUB_ 开头。')
-  }
-}
 
 export function parseConfigs(variables: RepoVariable[]): Config[] {
   const configs: Config[] = []
@@ -38,14 +33,6 @@ export function writable(repo: Repository, source: string) {
   if (repo.archived) return '已归档'
   if (repo.permissions?.push === false && !repo.permissions.admin) return '只读'
   return ''
-}
-
-export function checkVariable(value: string) {
-  if (!value.trim()) throw new Error('请填写配置值。')
-  if (new TextEncoder().encode(value).length > 48 * 1024) throw new Error('配置值超过 48 KB。')
-  if (/-----BEGIN [^-]*PRIVATE KEY-----|^ghsec:/i.test(value.trimStart())) {
-    throw new Error('私钥或密文不能直接写入 Variable，请使用 Secret 保存原始敏感值。')
-  }
 }
 
 // Compare the managed subset only. This also detects a new vault created in another tab.

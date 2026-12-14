@@ -1,0 +1,6 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "gh-sec-dev",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01"
+}

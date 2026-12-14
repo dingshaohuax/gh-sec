@@ -1,35 +1,68 @@
 # GhSec
 
-在浏览器中集中维护 GitHub Actions 配置，批量写入多个仓库的 **Secrets** 和 **Variables**。适合自用。前端由 Vite、React、React Router 和 Ant Design 构建。Supabase 只处理 GitHub 登录，无需自建 API 或业务数据表。
+集中管理 GitHub Actions 的 Secrets 和 Variables，一次选择多个仓库，核对后批量写入。使用 GitHub 账号登录，配置保存在自己的 GitHub 仓库里。无需数据库。
 
-## 本地试用
+- [apps/web](apps/web) 使用 Vite、React、React Router 和 Ant Design。主密码派生、密钥解锁和目标仓库公钥加密都在浏览器中完成。
+- [apps/worker](apps/worker) 使用 [Hono](https://hono.dev/docs/getting-started/cloudflare-workers) 处理 GitHub OAuth、会话和受限的 GitHub API 请求。Cloudflare Workers [静态资源托管](https://developers.cloudflare.com/workers/static-assets/) 提供同域前端。
+- [shared](shared) 包含两端共用的数据类型、命名和配置校验规则。
 
-推荐使用 Node.js 24 和 pnpm 12.21.0。在项目目录运行以下命令。
+## 部署到 Cloudflare Workers
+
+使用 Node.js 24 和 pnpm 12.21.0。在仓库根目录执行以下命令。首次发布后，Wrangler 会输出站点地址。此时可以查看登录配置指引，完成下方设置后即可授权。
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm run wrangler:login
+pnpm run deploy
+```
+
+1. 打开站点，点击「登录尚未配置」查看当前域名的回调地址。在 GitHub [创建 OAuth App](https://github.com/settings/applications/new)。Application name 填 `GhSec`，Homepage URL 填站点首页，Authorization callback URL 填同一站点的 `/api/auth/callback`。示例见下表。
+2. 在 GitHub 的 OAuth App 设置中获取 Client ID，生成 Client Secret。进入 Cloudflare 控制台的 **Workers & Pages → gh-sec → Settings → Variables and Secrets**，添加下表的配置并部署。自用时建议先设置 `ALLOWED_GITHUB_USER`。
+3. 刷新站点，点击「使用 GitHub 登录」。确保登录账号已有 `gh-sec` 仓库且能读写其中的 Actions Variables，或通过 `STORAGE_REPO` 指定其他配置仓库。授权后会自动读取仓库和已保存的配置，默认不勾选任何项。
+
+| 环境 | Homepage URL | Authorization callback URL |
+| --- | --- | --- |
+| Workers 示例 | `https://gh-sec.example.workers.dev/` | `https://gh-sec.example.workers.dev/api/auth/callback` |
+| 本地开发 | `http://127.0.0.1:5173/` | `http://127.0.0.1:5173/api/auth/callback` |
+| 本地构建预览 | `http://127.0.0.1:8787/` | `http://127.0.0.1:8787/api/auth/callback` |
+
+生产环境请使用实际的 HTTPS 地址。自定义域名也需要更新 GitHub OAuth App 的首页和回调地址。建议本地和线上分别创建 OAuth App。
+
+### Worker 运行时配置
+
+| 名称 | 类型 | 说明 |
+| --- | --- | --- |
+| `GITHUB_CLIENT_ID` | 必填，文本或 Secret | GitHub OAuth App 的 Client ID |
+| `GITHUB_CLIENT_SECRET` | 必填，Secret | 同一 OAuth App 的 Client Secret |
+| `SESSION_SECRET` | 必填，Secret | 单独生成的高强度随机密钥，至少 32 个字符。可用 `openssl rand -hex 32` 生成。轮换后所有会话失效 |
+| `ALLOWED_GITHUB_USER` | 可选，文本 | 仅允许指定的 GitHub 用户名登录。留空时，任何能完成授权的用户均可使用自己的 GitHub 权限访问 |
+| `STORAGE_REPO` | 可选，文本 | 格式为 `owner/repo`，默认 `<当前用户>/gh-sec`。所有登录用户都会尝试访问指定的仓库，权限由 GitHub 决定 |
+| `APP_ORIGIN` | 可选，文本 | 限制 API 访问来源，例如 `https://gh-sec.example.workers.dev`，只填协议和域名。默认使用访问站点的来源 |
+
+也可通过 [Wrangler](https://developers.cloudflare.com/workers/configuration/secrets/) 的交互提示设置必填项。请分别粘贴对应的值，避免将密钥写入命令历史。Worker 使用运行时配置，更新后无需重新构建前端。
+
+```sh
+pnpm -F gh-sec-worker exec wrangler secret put GITHUB_CLIENT_ID
+pnpm -F gh-sec-worker exec wrangler secret put GITHUB_CLIENT_SECRET
+openssl rand -hex 32 | pnpm -F gh-sec-worker exec wrangler secret put SESSION_SECRET
+```
+
+### 可选的自动部署
+
+[GitHub Actions 工作流](.github/workflows/worker.yml) 会进行测试、构建和 Workers 部署预检。若要从 `main` 发布，在仓库 **Settings → Secrets and variables → Actions** 中配置 Repository variable `CLOUDFLARE_ACCOUNT_ID` 及 Repository secret `CLOUDFLARE_API_TOKEN`，令牌需要目标账户的 Workers Scripts 编辑权限。未设置账户 ID 时自动跳过发布。也可以手动运行工作流。
+
+迁移到 Worker 后，原有 `GHSEC_VAR_` 和 `GHSEC_SEC_` 配置与主密码可继续使用。若使用自定义配置仓库，请将仓库名填入 Worker 的 `STORAGE_REPO`。请勿把 Worker 密钥添加到任何 `VITE_` 变量或仓库源码中。
+
+## 本地开发
+
+```sh
+pnpm install --frozen-lockfile
+cp -n apps/worker/.dev.vars.example apps/worker/.dev.vars
+# 在 .dev.vars 中填写本地 OAuth App 和独立的会话密钥
 pnpm dev
 ```
 
-访问 [http://localhost:5173/](http://localhost:5173/)。未登录时使用内存中的示例数据，演示主密码为 `ghsec-demo`，解锁窗口可一键填入。示例仓库的写入只做模拟，刷新会重置。**请勿在演示模式中输入真实凭据。**
-
-## 接入 GitHub 登录
-
-1. 创建 Supabase 项目。在 [GitHub 登录提供方设置](https://supabase.com/docs/guides/auth/social-sign-in/auth-github) 中找到项目的 Callback URL，通常为 `https://<project-ref>.supabase.co/auth/v1/callback`。
-2. 在 GitHub [创建 OAuth App](https://github.com/settings/applications/new)。Homepage URL 填前端地址，Authorization callback URL 填上一步的 Supabase Callback URL。将 Client ID 和 Client Secret 填入 Supabase 的 GitHub 提供方并启用。Client Secret 只放在 Supabase。
-3. 在 Supabase Auth → URL Configuration 中设置 Site URL，并将本地和线上前端地址加入 [Redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls)。地址要包含实际端口、子路径和末尾的斜杠，不含 `#`。本地默认地址为 `http://localhost:5173/`，线上请填写实际的站点地址。
-4. 在本地执行 `cp .env.example .env.local`，填入下表中的前端参数，重新启动 Vite。Supabase 项目设置中的 API URL 和 publishable key 可以公开使用。
-5. 确认登录账号下已有名为 `gh-sec` 的仓库，或者配置 `VITE_STORAGE_REPO` 指向自己有读写权限的仓库。点击页面右上角「GitHub 登录」，完成授权后会加载真实配置和仓库列表。真实会话默认不勾选任何项。
-
-| 前端参数 | 用途 |
-| --- | --- |
-| `VITE_SUPABASE_URL` | Supabase 项目 URL，如 `https://<project-ref>.supabase.co` |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Supabase 的 `sb_publishable_...` 公开密钥。旧项目也可单独配置 `VITE_SUPABASE_ANON_KEY` |
-| `VITE_STORAGE_REPO` | 可选，格式为 `owner/repo`。留空时为当前 GitHub 用户的 `<login>/gh-sec`。固定后所有登录用户将尝试访问同一仓库，权限由 GitHub 决定 |
-
-**所有 `VITE_` 参数都按公开信息处理。** 不要填 GitHub Token、OAuth Client Secret、Supabase secret / service_role 密钥、SSH 私钥或主密码。
-
-修改前端参数后需重新构建。日常配置通过 GitHub API 实时读取和保存，无需重新部署。
+打开 [http://127.0.0.1:5173/](http://127.0.0.1:5173/)。Vite 将 `/api/` 请求代理至本地 Hono Worker。修改 `.dev.vars` 后重启开发服务。该文件已被 Git 忽略。**本地授权后会访问真实 GitHub 仓库**，建议先使用测试仓库。
 
 ## 使用与存储
 
@@ -38,7 +71,7 @@ pnpm dev
 - 在「批量注入」筛选并勾选配置和仓库。「全选」作用于当前筛选结果，改变筛选条件会保留之前的选择。配置仓库、归档仓库和已知只读仓库不可勾选。
 - 核对确认窗口中的所有目标。已有的同名同类型项会被覆盖，已写入的项无法自动回滚。写入按顺序执行，可在当前项结束后停止，在结果窗口重试未成功项。授权失效或触发限流时停止后续写入。
 - 10 分钟未操作会自动锁定、关闭未保存的配置编辑和解锁窗口，并停止含 Secret 的批次中后续的写入。已经发出的请求仍可能完成。
-- 「注入记录」只在本次页面会话内保留仓库名、配置名和执行结果，不记录值。刷新网页后需重新登录，页面内的「刷新」只重新加载数据并锁定密钥。
+- 「注入记录」只在本次页面会话内保留仓库名、配置名和执行结果，不记录值。刷新网页会清空记录并锁定密钥，有效的 GitHub 登录仍会保留。页面内的「刷新」会重新加载数据并锁定密钥。
 
 应用仅管理配置仓库中带专用前缀的 **Actions Variables**。前缀区分存储类型，避免误改仓库已有的变量。写入目标时会移除前缀。
 
@@ -52,7 +85,8 @@ pnpm dev
 
 ## 安全边界
 
-- 登录使用 [PKCE](https://supabase.com/docs/guides/auth/sessions/pkce-flow)。仅登录跳转所需的临时校验值存入 sessionStorage。GitHub provider token 和 Supabase 会话只保留在页面内存中。退出登录会清理当前会话。若要撤销 GitHub 授权，请到 [Authorized OAuth Apps](https://github.com/settings/applications) 操作。
+- [GitHub OAuth](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) 使用随机 `state` 和 PKCE。Worker 用 Client Secret 换取访问令牌，并将会话用 AES-GCM 加密后保存在 HttpOnly Cookie 中。线上 Cookie 启用 Secure 和 SameSite=Lax。页面脚本拿不到 GitHub Token。
+- 登录最长保留 8 小时。页面请求会校验当前会话标识，避免切换账号后旧标签页继续写入。退出会清除浏览器 Cookie，已复制的 Cookie 在到期前仍可能有效。如要撤销 GitHub 授权，请到 [Authorized OAuth Apps](https://github.com/settings/applications) 操作。
 - GitHub OAuth 的 [`repo` 权限](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) 涵盖公有和私有仓库，范围较大。只在可信站点登录，限制前端仓库和发布流程的写权限。避免和不可信网页共用同一域名。分发前确认目标仓库及工作流可信，尽量为不同项目分配独立、权限有限的凭据。
 - 浏览器使用 PBKDF2-HMAC-SHA-256（600,000 次、随机 16 字节盐）派生不可导出的 AES-256-GCM 密钥。每次保存使用独立的 12 字节随机 IV，并认证版本和配置名。密文可被有权限的用户读取，弱主密码存在离线猜解风险。不要手工改名或混用不同密钥库的密文。每次解锁会校验所有 Secret。
 - 写入目标 Secret 时，浏览器将解密后的值用该仓库公钥封装为 libsodium sealed box，提交密文和 key ID。普通 Variable 以明文提交。GitHub 的[单个变量上限为 48 KB](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#limits-for-configuration-variables)，再扣除密文封装与 Base64 开销，当前格式单个 Secret 最多支持 36,809 个 UTF-8 字节。
@@ -63,8 +97,9 @@ pnpm dev
 
 ```sh
 pnpm test
-pnpm build
+pnpm typecheck
+pnpm run deploy:check
 pnpm preview
 ```
 
-单测使用模拟 HTTP 和本地临时密钥，覆盖 OAuth 回调、仓库分页、密文校验、配置冲突、目标公钥加密、部分失败和停止写入。构建前会运行 TypeScript 类型检查。
+单测使用模拟 HTTP 和临时密钥，覆盖 OAuth 回调、跨站请求、会话切换、仓库分页、密文校验、配置冲突、目标公钥加密、部分失败和停止写入。`deploy:check` 构建前端并执行 Wrangler 部署预检，不会发布。`pnpm preview` 通过本地 Worker 同时提供构建产物和 API，与开发模式共用 8787 端口，请先关闭 `pnpm dev`。

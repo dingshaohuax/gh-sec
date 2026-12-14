@@ -1,15 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router'
-import { Alert, App as AntApp, Button, Dropdown, Modal, Spin, Tooltip } from 'antd'
-import { GithubFilled } from '@ant-design/icons'
+import { Alert, App as AntApp, Button, Dropdown, Modal, Spin } from 'antd'
+import { Login } from './components/Login'
 import {
   BookMarked, ChevronDown, CircleHelp, ExternalLink, History as HistoryIcon,
   Layers, LockKeyhole, LockKeyholeOpen, LogOut, Send, ShieldCheck, SlidersHorizontal, X,
 } from 'lucide-react'
-import { authConfigured, completeLogin, logout, startLogin } from './lib/auth'
+import { loginError, logout, readSession, watchSession } from './lib/auth'
 import { GitHubApi, type GitHubUser, type Repository } from './lib/github'
 import { ensureCurrent, parseConfigs, saveConfig, sourceName, writable, type Config, type Store } from './lib/configs'
-import { createDemo, demoSource } from './lib/demo'
 import type { VaultKey } from './lib/vault'
 import { planWrites, runBatch, type Run, type Write } from './lib/batch'
 import { EditorDialog, errorText, RemoveDialog, UnlockDialog } from './components/ConfigDialogs'
@@ -17,11 +16,11 @@ import { ConfigPanel, RepoPanel } from './components/Selectors'
 import { ConfirmDialog, History, ReportDialog } from './components/Runs'
 
 interface Session {
+  sessionId: string
   api: Store
   source: string
-  user?: GitHubUser
-  controller?: AbortController
-  warning?: string
+  user: GitHubUser
+  controller: AbortController
 }
 
 const pages = [
@@ -34,36 +33,52 @@ type Dialog = { type: 'unlock'; jobs?: Write[] } | { type: 'edit'; item?: Config
   { type: 'remove'; item: Config } | { type: 'run'; jobs: Write[] } |
   { type: 'report'; run: Run; retry?: boolean } | { type: 'help' }
 
-async function initialize(): Promise<Session> {
-  let warning
-  try {
-    const token = await completeLogin()
-    if (token) {
-      const controller = new AbortController()
-      const api = new GitHubApi(token, controller.signal)
-      const user = await api.getUser()
-      const source = import.meta.env.VITE_STORAGE_REPO?.trim() || user.login + '/gh-sec'
-      return { api, user, source, controller }
-    }
-  } catch (err) {
-    warning = errorText(err)
-    await logout().catch(() => undefined)
-  }
-  return { api: await createDemo(), source: demoSource, warning }
-}
-
 export function App() {
   const [session, setSession] = useState<Session>()
+  const [interrupted, setInterrupted] = useState<Run>()
+  const [configured, setConfigured] = useState<boolean>()
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   useEffect(() => {
-    void initialize().then(setSession).catch(err => setError(errorText(err)))
+    const url = new URL(location.href)
+    if (url.searchParams.has('error')) {
+      setError(loginError(url.searchParams.get('error')))
+      history.replaceState(history.state, '', '/')
+    }
+    const controller = new AbortController()
+    function expired() {
+      controller.abort()
+      setError('GitHub 会话已过期或已切换，请重新登录。')
+      setSession(undefined)
+    }
+    void readSession().then(({ configured, user, source, sessionId }) => {
+      if (controller.signal.aborted) return
+      setConfigured(configured)
+      if (user && source && sessionId) {
+        watchSession(sessionId, expired, controller.signal)
+        const api = new GitHubApi(sessionId, controller.signal, expired)
+        setSession({ api, user, source, sessionId, controller })
+      }
+    }).catch(() => setError('暂时无法连接登录服务，请稍后重试。'))
+      .finally(() => setLoading(false))
+    const restored = (event: PageTransitionEvent) => {
+      if (event.persisted) location.reload()
+    }
+    window.addEventListener('pageshow', restored)
+    return () => {
+      controller.abort()
+      window.removeEventListener('pageshow', restored)
+    }
   }, [])
-  if (error) return <div className="boot"><Alert showIcon type="error" title={error}/></div>
-  if (!session) return <div className="boot"><Spin size="large"/></div>
-  return <Workspace {...session}/>
+  if (loading) return <div className="boot"><Spin size="large"/></div>
+  if (!session) return <>
+    <Login configured={configured} error={error}/>
+    {interrupted && <ReportDialog run={interrupted} close={() => setInterrupted(undefined)}/>}
+  </>
+  return <Workspace {...session} onInterrupted={setInterrupted}/>
 }
 
-function Workspace({ api, user, source, warning, controller }: Session) {
+function Workspace({ api, user, source, sessionId, controller, onInterrupted }: Session & { onInterrupted: (run: Run) => void }) {
   const { message } = AntApp.useApp()
   const { pathname } = useLocation()
   const page = pages.find(p => p.path === pathname) ?? pages[0]!
@@ -77,7 +92,6 @@ function Workspace({ api, user, source, warning, controller }: Session) {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [redirecting, setRedirecting] = useState(false)
-  const demo = !user
   const secrets = configs.filter(item => item.kind === 'Secret')
   const writes = configNames.length * repoNames.length
   const lastActivity = useRef(Date.now())
@@ -102,10 +116,8 @@ function Workspace({ api, user, source, warning, controller }: Session) {
       setConfigs(items)
       if (repoList.status === 'rejected') throw repoList.reason
       const projects = repoList.value
-      selectRepos(current => initial && demo ? projects.slice(0, 2).map(repo => repo.full_name)
-        : current.filter(name => projects.some(repo => repo.full_name === name && !writable(repo, source))))
-      selectConfigs(current => initial && demo ? items.slice(0, 3).map(c => c.name)
-        : current.filter(name => items.some(c => c.name === name)))
+      selectRepos(current => current.filter(name => projects.some(repo => repo.full_name === name && !writable(repo, source))))
+      selectConfigs(current => current.filter(name => items.some(c => c.name === name)))
       if (!initial) void message.success('仓库和配置已刷新')
     } catch (err) {
       setLoadError(errorText(err))
@@ -146,32 +158,22 @@ function Workspace({ api, user, source, warning, controller }: Session) {
   }, [key, hasDraft])
 
   useEffect(() => {
-    if (!controller) return
-    function onRestore(event: PageTransitionEvent) {
-      if (event.persisted) location.reload()
-    }
     const stop = () => controller.abort()
     window.addEventListener('pagehide', stop)
-    window.addEventListener('pageshow', onRestore)
-    return () => {
-      window.removeEventListener('pagehide', stop)
-      window.removeEventListener('pageshow', onRestore)
-    }
+    return () => window.removeEventListener('pagehide', stop)
   }, [controller])
 
-  async function login() {
-    if (!authConfigured) return setDialog({ type: 'help' })
-    setRedirecting(true)
-    try { await startLogin() }
-    catch (err) { setRedirecting(false); void message.error(errorText(err)) }
-  }
-
   async function signOut() {
-    controller?.abort()
     setKey(null)
     setRedirecting(true)
-    try { await logout() }
-    finally { location.reload() }
+    try {
+      await logout(sessionId)
+      controller.abort()
+      location.replace('/')
+    } catch {
+      setRedirecting(false)
+      void message.error('未能退出登录，请检查网络后重试。')
+    }
   }
 
   function confirm(jobs: Write[]) {
@@ -187,9 +189,9 @@ function Workspace({ api, user, source, warning, controller }: Session) {
       else setDialog({ type: 'edit', item })
     }}
     remove={item => setDialog({ type: 'remove', item })} refresh={() => void refresh()} loading={loading}/>
-  const keyProps = { close, demo, secrets }
+  const keyProps = { close, secrets }
 
-  if (user && redirecting) return <div className="boot"><Spin size="large"/></div>
+  if (redirecting) return <div className="boot"><Spin size="large"/></div>
   return <>
     <header className="masthead">
       <div className="container nav-bar">
@@ -197,20 +199,15 @@ function Workspace({ api, user, source, warning, controller }: Session) {
         <nav>{pages.map(({ path, icon: Icon, title }) =>
           <NavLink to={path} key={path} end><Icon size={17}/>{title}</NavLink>)}</nav>
         <div className="account">
-          {demo && <Tooltip title="使用本地示例数据，刷新后重置。不会写入真实仓库。">
-            <button className="demo-label" onClick={() => setDialog({ type: 'help' })}><i/>演示模式</button>
-          </Tooltip>}
           <Button type="text" shape="circle" className="help" aria-label="使用帮助"
             icon={<CircleHelp size={19}/>} onClick={() => setDialog({ type: 'help' })}/>
-          {user ? <Dropdown trigger={['click']} menu={{ items: [
+          <Dropdown trigger={['click']} menu={{ items: [
             { key: 'out', label: '退出登录', icon: <LogOut size={16}/>, onClick: signOut },
           ] }}>
             <Button type="text" loading={redirecting} className="user">
               <img width={26} height={26} alt="" src={user.avatar_url}/>{user.login}<ChevronDown size={14}/>
             </Button>
-          </Dropdown> : <Button className="github" aria-label="GitHub 登录" icon={<GithubFilled/>} loading={redirecting} onClick={login}>
-            GitHub 登录
-          </Button>}
+          </Dropdown>
         </div>
       </div>
     </header>
@@ -219,10 +216,9 @@ function Workspace({ api, user, source, warning, controller }: Session) {
         <div><h1>{page.title}</h1><p>{page.description}</p></div>
         {pathname === '/configs' ? lockButton : <img src="./flow.svg" alt="" className="flow"/>}
       </div>
-      {warning && <Alert className="notice" type="warning" title={warning} showIcon closable/>}
       {loadError && <Alert className="notice" type="error" showIcon title={loadError}
         description={<>请确认配置仓库 <b>{source}</b> 已存在，且有权读写其 Actions Variables。
-          {source === user?.login + '/gh-sec' && !repos.some(r => r.full_name.toLowerCase() === source.toLowerCase()) && <>
+          {source === user.login + '/gh-sec' && !repos.some(r => r.full_name.toLowerCase() === source.toLowerCase()) && <>
             {' '}<a href="https://github.com/new?name=gh-sec" target="_blank" rel="noopener noreferrer">新建 gh-sec 仓库 ↗</a>
           </>}</>}
         action={<Button onClick={() => void refresh()}>重新加载</Button>}/>}
@@ -255,12 +251,12 @@ function Workspace({ api, user, source, warning, controller }: Session) {
       <footer>
         <span><ShieldCheck size={15}/>密钥仅在浏览器本地解密</span>
         <span><BookMarked size={14}/>配置仓库
-          {demo ? <span>{source}</span> : <a href={'https://github.com/' + source + '/settings/variables/actions'}
-            target="_blank" rel="noopener noreferrer">{source}<ExternalLink size={12}/></a>}
+          <a href={'https://github.com/' + source + '/settings/variables/actions'}
+            target="_blank" rel="noopener noreferrer">{source}<ExternalLink size={12}/></a>
         </span>
       </footer>
     </main>
-    {dialog?.type === 'help' && <HelpDialog close={close} demo={demo} />}
+    {dialog?.type === 'help' && <HelpDialog close={close} />}
     {dialog?.type === 'unlock' && <UnlockDialog {...keyProps} unlock={vault => {
       if (activeDraft.current !== dialog) return
       unlock(vault)
@@ -288,7 +284,7 @@ function Workspace({ api, user, source, warning, controller }: Session) {
       close()
       void message.success('配置已删除')
     }}/>}
-    {dialog?.type === 'run' && <ConfirmDialog jobs={dialog.jobs} repos={repos} demo={demo} close={close}
+    {dialog?.type === 'run' && <ConfirmDialog jobs={dialog.jobs} repos={repos} close={close}
       execute={async (batch, progress) => {
         if (dialog.jobs.some(job => job.kind === 'Secret')) {
           if (!key) throw new Error('密钥已锁定，请重新解锁。')
@@ -296,32 +292,28 @@ function Workspace({ api, user, source, warning, controller }: Session) {
         }
         try {
           await ensureCurrent(api, source, configs)
-          const results = await runBatch(api, dialog.jobs, configs, key, batch.signal, progress)
+          const signal = AbortSignal.any([batch.signal, controller.signal])
+          const results = await runBatch(api, dialog.jobs, configs, key, signal, progress)
           const run = { time: Date.now(), results }
+          if (controller.signal.aborted) return onInterrupted(run)
           setRuns(previous => [run, ...previous])
           setDialog({ type: 'report', run, retry: true })
         } finally {
           running.current = null
         }
       }}/>}
-    {dialog?.type === 'report' && <ReportDialog run={dialog.run} demo={demo}
+    {dialog?.type === 'report' && <ReportDialog run={dialog.run}
       close={close} retry={dialog.retry ? confirm : undefined}/>}
   </>
 }
 
-function HelpDialog({ close, demo }: { close: () => void; demo: boolean }) {
-  return <Modal open centered title={authConfigured ? '使用帮助' : '配置 GitHub 登录'} onCancel={close}
+function HelpDialog({ close }: { close: () => void }) {
+  return <Modal open centered title="使用帮助" onCancel={close}
     footer={<Button type="primary" onClick={close}>知道了</Button>}>
     <div className="fields">
-      {demo && <Alert title="演示模式只使用本页的示例数据，请勿输入真实密钥。" showIcon type="info"/>}
-      {!authConfigured && <>
-        <p>在 Supabase Auth 中启用 GitHub 登录，将以下页面加入 Redirect URLs。</p>
-        <code>{location.origin + location.pathname}</code>
-        <p>在本地 .env.local 或构建环境中设置以下两项，然后重新启动或构建前端。</p>
-        <code>VITE_SUPABASE_URL<br/>VITE_SUPABASE_PUBLISHABLE_KEY</code>
-      </>}
-      <p>GitHub 登录会请求 <code>repo</code> 权限。请仅在可信站点授权。刷新后需重新登录。</p>
-      <p>默认使用登录账号下的 gh-sec 仓库保存配置。新建 Secret 时设置主密码，之后选择配置和仓库，解锁并确认写入。</p>
+      <p>在「配置管理」中添加普通变量或密钥。首次保存 Secret 需要设置主密码，请妥善备份。</p>
+      <p>勾选配置与目标仓库，在确认窗口核对后写入。已写入的同名配置会被覆盖。</p>
+      <p>刷新页面会保留有效的登录会话并重新锁定密钥。连续 10 分钟未操作也会锁定。使用共享电脑时，请点击头像退出登录。</p>
       <a href="https://github.com/dingshaohuax/gh-sec#readme" target="_blank" rel="noopener noreferrer">查看部署与使用说明 ↗</a>
     </div>
   </Modal>

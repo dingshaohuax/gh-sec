@@ -16,7 +16,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .lucide { stroke-width: 1.85; }
 code { font: .94em var(--mono); }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.ant-btn .ant-btn-icon, .actions, .account, .brand, .nav-bar, nav, nav a, .demo-label,
+.ant-btn .ant-btn-icon, .actions, .account, .brand, .nav-bar, nav, nav a,
 h2, .panel-top, .filters, .select-all, .row, .language, .visibility, .summary, .equation,
 footer, footer span, footer a, .safety, .totals, .run, .intro {
   display: flex;
@@ -40,14 +40,8 @@ nav a.active::after {
   background: var(--accent); border-radius: 6px 6px 0 0;
 }
 .account { margin-left: auto; gap: 15px; }
-.demo-label {
-  gap: 7px; font-size: 12px; font-weight: 500; color: #905e19;
-  background: #fff7e6; padding: 4px 10px; border-radius: 20px;
-}
-.demo-label i, .language i { width: 7px; height: 7px; background: #f3a42e; border-radius: 50%; flex-shrink: 0; }
+.language i { width: 7px; height: 7px; background: #f3a42e; border-radius: 50%; flex-shrink: 0; }
 .account .help { color: #778197; }
-.account .github { background: #182035; color: #fff; border-color: #182035; padding: 0 16px; }
-.account .github:hover:not(:disabled) { background: #323d56; color: #fff; border-color: #323d56; }
 .github .anticon { font-size: 18px; }
 .user img { border-radius: 50%; }
 .intro { justify-content: space-between; position: relative; height: 136px; }
@@ -157,7 +151,6 @@ footer a:hover { color: var(--accent); }
 .fields label { display: grid; gap: 6px; }
 .fields .ant-segmented-item-label { display: flex; justify-content: center; align-items: center; gap: 6px; }
 .fields .ant-input-lg, .fields .ant-input-affix-wrapper-lg { font-size: 14px; }
-.fields .demo-tip { background: #f1f4ff; padding: 8px 12px; border-radius: 8px; color: #4452b9; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }
 .fields code { color: #4858ba; }
 .safety { gap: 6px; font-size: 13px; }
 .result-list { max-height: 38vh; overflow-y: auto; }
@@ -199,8 +192,6 @@ footer a:hover { color: var(--accent); }
   .nav-bar { flex-wrap: wrap; height: auto; gap: 0; padding-top: 12px; }
   .brand { font-size: 21px; gap: 6px; }
   .brand img { width: 28px; height: 30px; }
-  .account .github { font-size: 13px; height: 33px; padding: 0 11px; }
-  .demo-label { padding: 4px 8px; font-size: 11px; gap: 5px; }
   nav { order: 2; height: 50px; width: 100%; justify-content: space-between; gap: 4px; margin-top: 4px; }
   nav svg, .repo-icon { display: block; }
   nav a { font-size: 13px; gap: 6px; padding: 0 4px; }
@@ -249,4 +240,42 @@ footer a:hover { color: var(--accent); }
   .columns { --row: clamp(54px, 7.3vh, 62px); }
   .summary { padding-block: 15px; margin-top: 16px; }
   footer { padding-block: 14px; }
+}
+
+.login-page {
+  position: relative; min-height: 100svh; display: flex; flex-direction: column;
+  background: radial-gradient(ellipse at 50% 35%, #e9eeff 0%, #f6f8fd 67%);
+}
+.login-header {
+  min-height: 70px; display: flex; justify-content: space-between; align-items: center;
+  background: #fff; border-bottom: 1px solid var(--line); padding-inline: max(5%, (100% - 1184px) / 2);
+}
+.login-header a, .login-foot { display: inline-flex; align-items: center; gap: 7px; color: #63708a; }
+.login-header a:hover { color: var(--accent); }
+.login-body {
+  flex: 1; display: grid; align-content: center; justify-items: center;
+  padding: 36px 16px max(48px, 10vh); gap: 23px;
+}
+.login-card {
+  width: min(438px, 100%); min-width: 0; text-align: center; padding: 30px 42px 36px;
+  border: 1px solid #e0e6f4; background: #fff; border-radius: 22px;
+  box-shadow: 0 20px 58px #2945770d, 0 3px 10px #34497905;
+}
+.login-art { margin-inline: -18px; }
+.login-art img { display: block; width: 100%; aspect-ratio: 396 / 136; }
+.login-card h1 { margin-block: 10px; font-weight: 670; }
+.login-card p { line-height: 1.8; color: #63708a; }
+.login-card .ant-alert { margin-top: 20px; text-align: left; }
+.login-card .ant-btn { margin-top: 28px; height: 46px; border-radius: 10px; }
+.login-card .github { background: #192237; box-shadow: 0 2px 4px #1720441a; gap: 10px; }
+.login-card .github:hover:not(:disabled) { background: #303e5a; }
+.login-card .github .anticon { font-size: 21px; }
+.scope, .setup-link { margin-top: 17px; color: #748097; font-size: 13px; }
+.setup-link { padding: 0; color: var(--accent); }
+.login-foot { font-size: 13px; color: #717f98; }
+@media(max-width: 510px) {
+  .login-card { padding: 22px 22px 28px; border-radius: 17px; }
+  .login-card h1 { font-size: 25px; }
+  .login-card p { font-size: 13px; }
+  .login-header { min-height: 60px; }
 }

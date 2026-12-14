@@ -1,21 +1,14 @@
-export type GitHubUser = { login: string; avatar_url: string }
-export type Repository = {
-  id: number
-  full_name: string
-  private: boolean
-  archived: boolean
-  fork: boolean
-  language?: string | null
-  permissions?: { admin?: boolean; push?: boolean }
-}
-export type RepoVariable = { name: string; value: string; updated_at: string }
+import { validateName, validRepo, type Repository, type RepoVariable } from '../../../../shared/github'
+export type { Repository, RepoVariable, GitHubUser } from '../../../../shared/github'
 
 const errors: Record<number, string> = {
-  0: '无法连接 GitHub，请检查网络后重试。',
+  0: '无法连接服务，请检查网络后重试。',
+  400: '仓库名称、配置名称或配置内容无效。',
   401: 'GitHub 授权已失效，请重新登录。',
   403: 'GitHub 拒绝访问，请检查仓库权限、repo 授权和组织 SSO。',
   404: '仓库或配置不存在，或你没有访问权限。',
   409: '仓库配置发生冲突，请刷新后重试。',
+  413: '配置内容超过大小限制。',
   422: 'GitHub 未接受该配置，请检查名称、重复项和大小限制。',
   429: 'GitHub 请求已达速率限制，请稍后重试。',
 }
@@ -30,15 +23,17 @@ export class GitHubError extends Error {
   }
 }
 
-function actionsPath(repo: string) {
-  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) {
+function repoPath(area: 'source' | 'targets', repo: string) {
+  if (!validRepo(repo)) {
     throw new GitHubError(400, '请使用 owner/repo 格式的仓库名。')
   }
-  return `/repos/${repo}/actions`
+  return `/${area}/${repo}`
 }
 
 function configName(name: string) {
-  if (!/^[a-z_][a-z0-9_]*$/i.test(name) || /^github_/i.test(name)) {
+  try {
+    validateName(name)
+  } catch {
     throw new GitHubError(400, '配置名称不符合 GitHub 命名规则。')
   }
   return name
@@ -68,15 +63,17 @@ async function readJson<T>(response: Response): Promise<T> {
 }
 
 export class GitHubApi {
-  #token: string
+  #sessionId: string
   #signal?: AbortSignal
+  #onUnauthorized?: () => void
   #limitedUntil = 0
   #nextWrite = 0
   #writes = Promise.resolve()
 
-  constructor(token: string, signal?: AbortSignal) {
-    this.#token = token
+  constructor(sessionId: string, signal?: AbortSignal, onUnauthorized?: () => void) {
+    this.#sessionId = sessionId
     this.#signal = signal
+    this.#onUnauthorized = onUnauthorized
   }
 
   async #request(path: string, method = 'GET', body?: Record<string, string>) {
@@ -85,18 +82,17 @@ export class GitHubApi {
 
     let response: Response
     try {
-      response = await fetch(`https://api.github.com${path}`, {
+      response = await fetch(`/api/github${path}`, {
         method,
         headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${this.#token}`,
-          'X-GitHub-Api-Version': '2026-03-10',
+          'X-GhSec-Session': this.#sessionId,
           ...(body && { 'Content-Type': 'application/json' }),
         },
         body: JSON.stringify(body),
         cache: 'no-store',
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
+        credentials: 'same-origin',
+        mode: 'same-origin',
+        referrerPolicy: 'same-origin',
         redirect: 'error',
         signal: this.#signal,
       })
@@ -112,14 +108,15 @@ export class GitHubApi {
     }
     if (response.ok) return response
 
-    // Never surface response bodies: validation errors may echo submitted values.
-    const retryAfter = Number(headers.get('retry-after')) * 1000
-    if (status === 429 || (status === 403 && (
-      exhausted || retryAfter || /rate limit/i.test(await response.text().catch(() => ''))
-    ))) {
+    if (status === 401) {
+      const notify = this.#onUnauthorized
+      this.#onUnauthorized = undefined
+      notify?.()
+    }
+    if (status === 429) {
+      const retryAfter = Number(headers.get('retry-after')) * 1000
       const delay = retryAfter || (exhausted ? 0 : 60_000)
       this.#limitedUntil = Math.max(this.#limitedUntil, Date.now() + delay)
-      throw new GitHubError(429)
     }
     throw new GitHubError(status)
   }
@@ -139,69 +136,43 @@ export class GitHubApi {
     return write
   }
 
-  async #pages<T, Page>(
-    path: string,
-    perPage: number,
-    unpack: (page: Page) => { items: T[]; total?: number },
-  ) {
+  async #pages<T>(path: string) {
     const result: T[] = []
     for (let page = 1; ; page++) {
-      // Construct pages ourselves. A Link URL must never receive the OAuth token.
-      const response = await this.#request(`${path}?per_page=${perPage}&page=${page}`)
-      const { items, total } = unpack(await readJson<Page>(response))
+      const response = await this.#request(`${path}?page=${page}`)
+      const { items, hasNext } = await readJson<{ items: T[]; hasNext: boolean }>(response)
       result.push(...items)
-      if (!items.length) return result
-      if (total !== undefined) {
-        if (result.length >= total) return result
-        continue
-      }
-      const link = response.headers.get('link')
-      if (link ? !link.includes('rel="next"') : items.length < perPage) return result
+      // A whole source page can be filtered out by the Worker.
+      if (!hasNext) return result
     }
-  }
-
-  async getUser(): Promise<GitHubUser> {
-    const { login, avatar_url } = await readJson<GitHubUser>(await this.#request('/user'))
-    return { login, avatar_url }
   }
 
   listRepositories() {
-    return this.#pages<Repository, Repository[]>('/user/repos', 100, items => ({ items }))
+    return this.#pages<Repository>('/repositories')
   }
 
   async listVariables(repo: string) {
-    return this.#pages<RepoVariable, { variables: RepoVariable[]; total_count: number }>(
-      `${actionsPath(repo)}/variables`,
-      30,
-      page => ({ items: page.variables, total: page.total_count }),
-    )
+    return this.#pages<RepoVariable>(`${repoPath('source', repo)}/variables`)
   }
 
   async createVariable(repo: string, name: string, value: string) {
-    return this.#write('POST', `${actionsPath(repo)}/variables`, { name: configName(name), value })
+    return this.#write('POST', `${repoPath('source', repo)}/variables/${configName(name)}`, { value })
   }
 
   async updateVariable(repo: string, name: string, value: string) {
-    return this.#write('PATCH', `${actionsPath(repo)}/variables/${configName(name)}`, { name, value })
+    return this.#write('PATCH', `${repoPath('source', repo)}/variables/${configName(name)}`, { value })
   }
 
   async deleteVariable(repo: string, name: string) {
-    return this.#write('DELETE', `${actionsPath(repo)}/variables/${configName(name)}`)
+    return this.#write('DELETE', `${repoPath('source', repo)}/variables/${configName(name)}`)
   }
 
   async upsertVariable(repo: string, name: string, value: string) {
-    try {
-      await this.#request(`${actionsPath(repo)}/variables/${configName(name)}`)
-    } catch (error) {
-      if (!(error instanceof GitHubError) || error.status !== 404) throw error
-      // GitHub also returns 404 for inaccessible repositories. Never mask a failed create.
-      return this.createVariable(repo, name, value)
-    }
-    return this.updateVariable(repo, name, value)
+    return this.#write('PUT', `${repoPath('targets', repo)}/variables/${configName(name)}`, { value })
   }
 
   async putSecret(repo: string, name: string, value: string) {
-    const path = `${actionsPath(repo)}/secrets`
+    const path = `${repoPath('targets', repo)}/secrets`
     const target = `${path}/${configName(name)}`
     const { key, key_id } = await readJson<{ key: string; key_id: string }>(
       await this.#request(`${path}/public-key`),

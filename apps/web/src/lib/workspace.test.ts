@@ -35,7 +35,7 @@ function mockStore(rows: RepoVariable[] = []) {
 describe('shared configurations', () => {
   it('isolates managed names and refuses conflicts and invalid destination names', () => {
     expect(parseConfigs([
-      row('HOST', 'unmanaged'), row('VITE_SUPABASE_URL', 'unmanaged'), row('GHSEC_OTHER', ''),
+      row('HOST', 'unmanaged'), row('BUILD_ONLY', 'unmanaged'), row('GHSEC_OTHER', ''),
       row('ghsec_sec_key', secret.value), remoteHost,
     ])).toEqual([secret, host])
     expect(() => parseConfigs([remoteHost, row('GHSEC_SEC_HOST', secret.value)])).toThrow('同名')

@@ -1,0 +1,20 @@
+{
+  "name": "gh-sec-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --config wrangler.dev.jsonc --port 8787 --ip 127.0.0.1",
+    "preview": "wrangler dev --port 8787 --ip 127.0.0.1",
+    "wrangler:login": "wrangler login",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": { "hono": "5.0.2" },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261210.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "4.173.1"
+  }
+}
